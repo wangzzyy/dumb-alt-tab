@@ -114,8 +114,7 @@ static int g_mruCount;
 static HWND g_minimizedBack[MAX_TASKS];
 static int g_minimizedBackCount;
 static bool g_overlayVisible;
-static volatile LONG g_switching;
-static volatile LONG g_cancelled;
+static bool g_switching;
 
 static SetProcessDpiAwarenessContextFn pSetProcessDpiAwarenessContext;
 static GetDpiForWindowFn pGetDpiForWindow;
@@ -350,22 +349,16 @@ static HICON LoadIconFromProcess(HWND hwnd) {
 }
 
 static HICON LoadWindowIcon(HWND hwnd) {
-    DWORD_PTR value = 0;
+    static const WPARAM kinds[] = { ICON_BIG, ICON_SMALL2, ICON_SMALL };
     const UINT timeoutMs = 80;
     HICON icon = NULL;
 
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &value) && value) {
-        icon = CopyIconIfValid((HICON)value);
-        if (icon) return icon;
-    }
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &value) && value) {
-        icon = CopyIconIfValid((HICON)value);
-        if (icon) return icon;
-    }
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &value) && value) {
+    for (int i = 0; i < COUNT_OF(kinds); ++i) {
+        DWORD_PTR value = 0;
+        if (!SendMessageTimeoutW(hwnd, WM_GETICON, kinds[i], 0,
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &value)) {
+            break;  /* timed out or hung: the other kinds would only stall again */
+        }
         icon = CopyIconIfValid((HICON)value);
         if (icon) return icon;
     }
@@ -425,8 +418,20 @@ static bool TaskListContains(HWND hwnd) {
 static void AddTask(HWND hwnd) {
     if (g_taskCount >= MAX_TASKS || TaskListContains(hwnd) || !IsAltTabWindow(hwnd)) return;
     g_tasks[g_taskCount].hwnd = hwnd;
-    g_tasks[g_taskCount].icon = LoadWindowIcon(hwnd);
+    g_tasks[g_taskCount].icon = NULL;
     ++g_taskCount;
+}
+
+/* Icons are fetched only when the selector is about to appear, not in
+   RefreshTaskList. WM_GETICON goes through SendMessageTimeout, and every
+   window whose thread is busy or stopped under a debugger costs the full
+   timeout, so a quick Alt+Tab tap must not wait on it. */
+static void LoadTaskIcons(void) {
+    for (int i = 0; i < g_taskCount; ++i) {
+        if (!g_tasks[i].icon) {
+            g_tasks[i].icon = LoadWindowIcon(g_tasks[i].hwnd);
+        }
+    }
 }
 
 static void RefreshTaskList(void) {
@@ -531,6 +536,7 @@ static void PositionOverlay(void) {
 static void ShowSelectorNow(void) {
     if (!g_overlay || g_taskCount <= 0 || g_overlayVisible) return;
     KillTimer(g_overlay, TIMER_SHOW_SELECTOR);
+    LoadTaskIcons();
     g_overlayVisible = true;
     PositionOverlay();
     InvalidateRect(g_overlay, NULL, FALSE);
@@ -606,7 +612,7 @@ static void HideOverlay(void) {
     }
     g_overlayVisible = false;
     ClearTasks();
-    InterlockedExchange(&g_switching, 0);
+    g_switching = false;
 }
 
 static void CycleSelection(bool reverse) {
@@ -631,85 +637,62 @@ static void SendSyntheticAltPulse(void) {
     SendInput(2, input, sizeof(INPUT));
 }
 
-static void AttachAndForeground(HWND hwnd) {
-    DWORD currentThread = GetCurrentThreadId();
-    DWORD targetThread = GetWindowThreadProcessId(hwnd, NULL);
-    DWORD foregroundThread = 0;
-    HWND foreground = GetForegroundWindow();
-    if (foreground) {
-        foregroundThread = GetWindowThreadProcessId(foreground, NULL);
-    }
-
-    BOOL attachedForeground = FALSE;
-    BOOL attachedTarget = FALSE;
-    if (foregroundThread && foregroundThread != currentThread) {
-        attachedForeground = AttachThreadInput(currentThread, foregroundThread, TRUE);
-    }
-    if (targetThread && targetThread != currentThread && targetThread != foregroundThread) {
-        attachedTarget = AttachThreadInput(currentThread, targetThread, TRUE);
-    }
-
-    BringWindowToTop(hwnd);
-    SetForegroundWindow(hwnd);
-
-    if (attachedTarget) {
-        AttachThreadInput(currentThread, targetThread, FALSE);
-    }
-    if (attachedForeground) {
-        AttachThreadInput(currentThread, foregroundThread, FALSE);
-    }
-}
-
 static void ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
 
+    /* Cross-thread ShowWindow and SetWindowPos wait for the target thread
+       to apply the change. A thread stopped under a debugger never does, so
+       the synchronous forms would hang this thread until the debuggee
+       continues. The asynchronous forms post the request instead.
+       SetForegroundWindow and SwitchToThisWindow already return at once. */
     if (IsIconic(hwnd)) {
-        ShowWindow(hwnd, SW_RESTORE);
+        ShowWindowAsync(hwnd, SW_RESTORE);
     }
 
     if (pSwitchToThisWindow) {
         pSwitchToThisWindow(hwnd, TRUE);
     }
 
-    if (GetForegroundWindow() != hwnd) {
-        AttachAndForeground(hwnd);
-    }
-    if (GetForegroundWindow() != hwnd) {
+    /* GetForegroundWindow() cannot judge the outcome: it reads NULL for a
+       moment after any cross-thread activation, and keeps reading NULL
+       while a stopped target cannot run. SetForegroundWindow's return value
+       reports the permission decision directly, so use that to decide on
+       the synthetic Alt press that unlocks foreground changes.
+
+       There is no AttachThreadInput fallback any more. Attaching only the
+       foreground thread's queue never granted permission, and attaching the
+       target's queue makes the activation synchronous, which hangs this
+       thread while the target is stopped under a debugger. */
+    if (!SetForegroundWindow(hwnd)) {
         SendSyntheticAltPulse();
         SetForegroundWindow(hwnd);
     }
 
     SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     MruPushFront(hwnd);
 }
 
 static void BeginOrCycleSwitch(bool reverse) {
-    if (InterlockedCompareExchange(&g_switching, 1, 1)) {
+    if (g_switching) {
         CycleSelection(reverse);
         return;
     }
 
     RefreshTaskList();
-    if (g_taskCount <= 0) {
-        InterlockedExchange(&g_switching, 0);
-        return;
-    }
+    if (g_taskCount <= 0) return;
 
     g_selectedIndex = (g_taskCount > 1) ? (reverse ? g_taskCount - 1 : 1) : 0;
-    InterlockedExchange(&g_cancelled, 0);
-    InterlockedExchange(&g_switching, 1);
-
+    g_switching = true;
     g_overlayVisible = false;
     SetTimer(g_overlay, TIMER_SHOW_SELECTOR, SELECTOR_DELAY_MS, NULL);
 }
 
 static void CommitSwitch(void) {
-    if (!InterlockedCompareExchange(&g_switching, 1, 1)) return;
+    if (!g_switching) return;
 
     HWND target = NULL;
-    if (!InterlockedCompareExchange(&g_cancelled, 0, 0) &&
-        g_selectedIndex >= 0 && g_selectedIndex < g_taskCount) {
+    if (g_selectedIndex >= 0 && g_selectedIndex < g_taskCount) {
         target = g_tasks[g_selectedIndex].hwnd;
     }
 
@@ -721,8 +704,7 @@ static void CommitSwitch(void) {
 }
 
 static void CancelSwitch(void) {
-    if (!InterlockedCompareExchange(&g_switching, 1, 1)) return;
-    InterlockedExchange(&g_cancelled, 1);
+    if (!g_switching) return;
     HideOverlay();
 }
 
@@ -784,7 +766,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
         case WM_DPICHANGED:
-            if (InterlockedCompareExchange(&g_switching, 1, 1)) {
+            if (g_switching) {
                 if (g_overlayVisible) {
                     PositionOverlay();
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -793,7 +775,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         case WM_TIMER:
             if (wParam == TIMER_SHOW_SELECTOR) {
-                if (InterlockedCompareExchange(&g_switching, 1, 1)) {
+                if (g_switching) {
                     ShowSelectorNow();
                 } else {
                     KillTimer(hwnd, TIMER_SHOW_SELECTOR);
@@ -840,6 +822,14 @@ static bool CreateOverlayWindow(void) {
 }
 
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    /* Tracks the physical key sequence as this thread sees it. It must not
+       be the UI thread's g_switching: that is set only after RefreshTaskList
+       returns, so an Alt release arriving during a slow refresh would find it
+       clear, never post WM_APP_ALTUP, and leave the selector open. Posted
+       messages stay in order, so the UI thread still sees WM_APP_ALTTAB
+       before the matching WM_APP_ALTUP. */
+    static bool switching;
+
     if (nCode != HC_ACTION) {
         return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
     }
@@ -849,7 +839,6 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
     bool keyUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
     bool altDown = (key->flags & LLKHF_ALTDOWN) != 0;
     bool injected = (key->flags & LLKHF_INJECTED) != 0;
-    bool switching = InterlockedCompareExchange(&g_switching, 1, 1) != 0;
 
     if (injected) {
         return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
@@ -865,17 +854,20 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 
     if (keyDown && key->vkCode == VK_TAB && altDown) {
         bool reverse = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        switching = true;
         PostThreadMessageW(g_uiThreadId, WM_APP_ALTTAB, reverse ? 1 : 0, 0);
         return 1;
     }
 
     if (switching && keyDown && key->vkCode == VK_ESCAPE) {
+        switching = false;
         PostThreadMessageW(g_uiThreadId, WM_APP_CANCEL, 0, 0);
         return 1;
     }
 
     if (switching && keyUp &&
         (key->vkCode == VK_MENU || key->vkCode == VK_LMENU || key->vkCode == VK_RMENU)) {
+        switching = false;
         PostThreadMessageW(g_uiThreadId, WM_APP_ALTUP, 0, 0);
         return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
     }
