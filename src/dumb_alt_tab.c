@@ -647,9 +647,13 @@ static void ActivateWindow(HWND hwnd) {
        SetForegroundWindow and SwitchToThisWindow already return at once. */
     if (IsIconic(hwnd)) {
         ShowWindowAsync(hwnd, SW_RESTORE);
-    }
-
-    if (pSwitchToThisWindow) {
+    } else if (pSwitchToThisWindow) {
+        /* Not for a minimized window: SwitchToThisWindow(hwnd, TRUE) restores
+           one itself, and because the restore above is only posted and has
+           not run yet, that would be a second SW_RESTORE. SW_RESTORE on a
+           window that is already restored but arranged (snapped) un-snaps it
+           back to its normal size. SetForegroundWindow below activates the
+           window either way. */
         pSwitchToThisWindow(hwnd, TRUE);
     }
 
