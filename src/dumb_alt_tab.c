@@ -626,15 +626,44 @@ static void CycleSelection(bool reverse) {
     InvalidateRect(g_overlay, NULL, FALSE);
 }
 
-static void SendSyntheticAltPulse(void) {
+/* An Alt pressed and released with no key between is a request for the
+   menu bar: Win32 menus (SC_KEYMENU) and toolkits such as Dear ImGui move
+   the keyboard focus there, out of whatever field had it. The foreground
+   window must never see one from us, so a Ctrl tap goes between: the hook
+   swallows Tab, which would otherwise leave the user's own Alt alone, and
+   the foreground unlock below presses Alt itself. Ctrl, not an unassigned
+   key as some tools use, since toolkits ignore keys they cannot map, and
+   not Shift, which with Alt switches the keyboard layout. */
+static void SetKey(INPUT *input, WORD vk, bool up) {
+    ZeroMemory(input, sizeof(*input));
+    input->type = INPUT_KEYBOARD;
+    input->ki.wVk = vk;
+    input->ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+}
+
+/* With Ctrl already held, Alt is not alone, and an injected Ctrl up would
+   release the user's Ctrl while it is still down. */
+static bool CtrlHeld(void) {
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+}
+
+static void SendAltMask(void) {
+    if (CtrlHeld()) return;
     INPUT input[2];
-    ZeroMemory(input, sizeof(input));
-    input[0].type = INPUT_KEYBOARD;
-    input[0].ki.wVk = VK_MENU;
-    input[1].type = INPUT_KEYBOARD;
-    input[1].ki.wVk = VK_MENU;
-    input[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SetKey(&input[0], VK_CONTROL, false);
+    SetKey(&input[1], VK_CONTROL, true);
     SendInput(2, input, sizeof(INPUT));
+}
+
+static void SendSyntheticAltPulse(void) {
+    INPUT input[4];
+    UINT n = 0;
+    bool mask = !CtrlHeld();
+    SetKey(&input[n++], VK_MENU, false);
+    if (mask) SetKey(&input[n++], VK_CONTROL, false);
+    if (mask) SetKey(&input[n++], VK_CONTROL, true);
+    SetKey(&input[n++], VK_MENU, true);
+    SendInput(n, input, sizeof(INPUT));
 }
 
 static void ActivateWindow(HWND hwnd) {
@@ -858,6 +887,9 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 
     if (keyDown && key->vkCode == VK_TAB && altDown) {
         bool reverse = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (!switching) {
+            SendAltMask();  /* the Tab goes nowhere: Alt must not be alone */
+        }
         switching = true;
         PostThreadMessageW(g_uiThreadId, WM_APP_ALTTAB, reverse ? 1 : 0, 0);
         return 1;
