@@ -682,6 +682,116 @@ static unsigned int CountNearBlackPixels(const void *data, SIZE_T pixelCount) {
     return nearBlack;
 }
 
+typedef struct ChromeChildProbe {
+    HWND parent;
+    unsigned int totalChildren;
+    unsigned int renderWidgetCount;
+} ChromeChildProbe;
+
+static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
+    ChromeChildProbe *probe = (ChromeChildProbe *)parameter;
+    if (!probe || !IsWindow(hwnd)) return TRUE;
+    ++probe->totalChildren;
+
+    WCHAR className[128] = L"";
+    GetClassNameW(hwnd, className, COUNT_OF(className));
+    RECT rect = {0, 0, 0, 0};
+    BOOL hasRect = GetWindowRect(hwnd, &rect);
+    HWND parent = GetParent(hwnd);
+    WCHAR detail[384];
+    swprintf(detail, COUNT_OF(detail),
+             L"child parent=0x%p class=%ls visible=%u rect=%ls%ld,%ld,%ld,%ld",
+             parent, className, IsWindowVisible(hwnd) ? 1U : 0U,
+             hasRect ? L"" : L"unavailable/",
+             rect.left, rect.top, rect.right, rect.bottom);
+    LogThumbnailEvent(L"CHROME_CHILD_WINDOW", hwnd, detail);
+
+    if (lstrcmpW(className, L"Chrome_RenderWidgetHostHWND") == 0 &&
+        probe->renderWidgetCount < 8) {
+        ++probe->renderWidgetCount;
+        /* Probe the renderer surface independently. This is diagnostic only:
+           it does not replace the currently displayed top-level capture. */
+        RECT childRect;
+        if (!GetWindowRect(hwnd, &childRect)) {
+            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
+                              L"GetWindowRect failed");
+            return TRUE;
+        }
+        int width = childRect.right - childRect.left;
+        int height = childRect.bottom - childRect.top;
+        if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+            (uint64_t)width * (uint64_t)height > 16000000ULL) {
+            WCHAR invalid[160];
+            swprintf(invalid, COUNT_OF(invalid),
+                     L"renderer dimensions rejected: %d x %d", width, height);
+            LogThumbnailEvent(L"CHROME_RENDER_PROBE_SKIP", hwnd, invalid);
+            return TRUE;
+        }
+
+        HDC screen = GetDC(NULL);
+        HDC memory = screen ? CreateCompatibleDC(screen) : NULL;
+        BITMAPINFO info;
+        ZeroMemory(&info, sizeof(info));
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void *pixels = NULL;
+        HBITMAP bitmap = memory
+            ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, NULL, 0)
+            : NULL;
+        if (!screen || !memory || !bitmap || !pixels) {
+            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
+                              L"could not allocate renderer probe DIB");
+            if (bitmap) DeleteObject(bitmap);
+            if (memory) DeleteDC(memory);
+            if (screen) ReleaseDC(NULL, screen);
+            return TRUE;
+        }
+
+        HGDIOBJ previous = SelectObject(memory, bitmap);
+        SIZE_T pixelCount = (SIZE_T)width * (SIZE_T)height;
+        ZeroMemory(pixels, pixelCount * 4);
+        BOOL painted = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
+        if (!painted) painted = PrintWindow(hwnd, memory, 0);
+        SelectObject(memory, previous);
+        DeleteDC(memory);
+        ReleaseDC(NULL, screen);
+
+        if (painted) {
+            uint64_t hash = HashCapturedPixels(pixels, pixelCount * 4);
+            unsigned int nearBlack = CountNearBlackPixels(pixels, pixelCount);
+            unsigned int blackPermille =
+                (unsigned int)(((uint64_t)nearBlack * 1000ULL) / pixelCount);
+            WCHAR result[256];
+            swprintf(result, COUNT_OF(result),
+                     L"renderer PrintWindow delivered; parent=0x%p size=%d x %d hash=0x%016llx near_black_permille=%u",
+                     probe->parent, width, height,
+                     (unsigned long long)hash, blackPermille);
+            LogThumbnailEvent(L"CHROME_RENDER_PROBE_SUCCESS", hwnd, result);
+        } else {
+            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
+                              L"PrintWindow failed for renderer child");
+        }
+        DeleteObject(bitmap);
+    }
+    return TRUE;
+}
+
+static void ProbeChromeChildWindows(HWND hwnd) {
+    ChromeChildProbe probe;
+    ZeroMemory(&probe, sizeof(probe));
+    probe.parent = hwnd;
+    EnumChildWindows(hwnd, EnumChromeChildProc, (LPARAM)&probe);
+    WCHAR detail[160];
+    swprintf(detail, COUNT_OF(detail),
+             L"enumeration complete; descendants=%u renderer_children=%u",
+             probe.totalChildren, probe.renderWidgetCount);
+    LogThumbnailEvent(L"CHROME_CHILD_ENUM_COMPLETE", hwnd, detail);
+}
+
 static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     CaptureResult *result = (CaptureResult *)HeapAlloc(
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
@@ -792,6 +902,7 @@ static DWORD WINAPI CaptureWorkerProc(void *context) {
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         if (message.message == WM_APP_CAPTURE_REQUEST) {
+            ProbeChromeChildWindows((HWND)message.wParam);
             CaptureResult *result = CaptureWindowFrame((HWND)message.wParam);
             if (result && (!g_overlay ||
                 !PostMessageW(g_overlay, WM_APP_CAPTURE_READY, 0, (LPARAM)result))) {
