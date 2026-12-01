@@ -904,8 +904,16 @@ static void UpdateTaskThumbnails(const Layout *layout) {
             swprintf(detail, COUNT_OF(detail), L"DwmUpdateThumbnailProperties failed hr=0x%08lx",
                      (unsigned long)updateHr);
             LogThumbnailEvent(L"DWM_THUMBNAIL_UPDATE_FAILED", task->hwnd, detail);
-            DwmUnregisterThumbnail(task->thumbnail);
+            HRESULT unregisterHr = DwmUnregisterThumbnail(task->thumbnail);
+            swprintf(detail, COUNT_OF(detail), L"after update failure; unregister hr=0x%08lx",
+                     (unsigned long)unregisterHr);
+            LogThumbnailEvent(L"DWM_THUMBNAIL_UNREGISTER_AFTER_UPDATE_FAILURE", task->hwnd, detail);
             task->thumbnail = NULL;
+        } else {
+            WCHAR detail[160];
+            swprintf(detail, COUNT_OF(detail), L"destination=%ld,%ld,%ld,%ld",
+                     destination.left, destination.top, destination.right, destination.bottom);
+            LogThumbnailEvent(L"DWM_THUMBNAIL_UPDATE_OK", task->hwnd, detail);
         }
     }
 }
