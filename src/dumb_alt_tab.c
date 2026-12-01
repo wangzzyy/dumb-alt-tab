@@ -88,8 +88,8 @@ typedef struct TaskItem {
     HBITMAP capturedFrame;
     int captureWidth;
     int captureHeight;
-    uint64_t captureHash;
-    unsigned int unchangedCaptureCount;
+    uint64_t captureHashes[3];
+    unsigned int unchangedCaptureCounts[3];
     unsigned int captureMethod;
     bool capturePending;
     bool wasOffscreen;
@@ -853,29 +853,30 @@ static void AcceptCaptureResult(CaptureResult *result) {
         task->capturePending = false;
         if (result->bitmap && IsWindow(task->hwnd) && !IsIconic(task->hwnd) &&
             IsWindowOutsideVirtualScreen(task->hwnd)) {
-            bool sameFrame = task->captureHash != 0 &&
-                             task->captureHash == result->frameHash;
+            unsigned int methodIndex = result->method % 3;
+            uint64_t previousHash = task->captureHashes[methodIndex];
+            bool sameFrame = previousHash != 0 && previousHash == result->frameHash;
             WCHAR detail[256];
             if (sameFrame) {
-                ++task->unchangedCaptureCount;
+                ++task->unchangedCaptureCounts[methodIndex];
                 swprintf(detail, COUNT_OF(detail),
                          L"method=%u frame unchanged; hash=0x%016llx consecutive_unchanged=%u",
-                         result->method, (unsigned long long)result->frameHash,
-                         task->unchangedCaptureCount);
-                LogThumbnailEvent(L"PRINTWINDOW_FRAME_UNCHANGED", task->hwnd, detail);
+                         methodIndex, (unsigned long long)result->frameHash,
+                         task->unchangedCaptureCounts[methodIndex]);
+                LogThumbnailEvent(L"CAPTURE_FRAME_UNCHANGED", task->hwnd, detail);
             } else {
                 swprintf(detail, COUNT_OF(detail),
                          L"method=%u pixels changed/new baseline; old_hash=0x%016llx new_hash=0x%016llx",
-                         result->method, (unsigned long long)task->captureHash,
+                         methodIndex, (unsigned long long)previousHash,
                          (unsigned long long)result->frameHash);
-                LogThumbnailEvent(L"PRINTWINDOW_FRAME_CHANGED", task->hwnd, detail);
-                task->unchangedCaptureCount = 0;
+                LogThumbnailEvent(L"CAPTURE_FRAME_CHANGED", task->hwnd, detail);
+                task->unchangedCaptureCounts[methodIndex] = 0;
             }
+            task->captureHashes[methodIndex] = result->frameHash;
             if (task->capturedFrame) DeleteObject(task->capturedFrame);
             task->capturedFrame = result->bitmap;
             task->captureWidth = result->width;
             task->captureHeight = result->height;
-            task->captureHash = result->frameHash;
             WCHAR appliedDetail[96];
             swprintf(appliedDetail, COUNT_OF(appliedDetail),
                      L"captured bitmap installed; method=%u", result->method);
