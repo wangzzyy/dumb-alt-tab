@@ -42,5 +42,9 @@ Run `dumb_alt_tab.exe`, then use `Alt+Tab`, `Alt+Shift+Tab`, `Esc`, and
 Alt release like the classic switcher. `Ctrl+Alt+Shift+Q` exits the
 resident process.
 
+The thumbnail build displays live DWM previews for normal windows, with
+application icons as a fallback for minimized windows or when DWM cannot
+provide a preview. Preview handles are released when the switcher closes.
+
 
 [aas-sign]: https://github.com/skeeto/aas-sign
