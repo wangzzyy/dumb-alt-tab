@@ -1,0 +1,50 @@
+name: Build portable Windows executable
+
+on:
+  push:
+    branches:
+      - feature/live-window-thumbnails
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install MinGW toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make gcc-mingw-w64-x86-64
+
+      - name: Build unsigned, non-UIAccess executable
+        run: make dumb_alt_tab-unsigned.exe
+
+      - name: Prepare portable package
+        run: |
+          mkdir -p dist
+          cp dumb_alt_tab-unsigned.exe dist/dumb-alt-tab.exe
+          cp README.md dist/README.txt
+          cat > dist/运行说明.txt <<'EOF'
+          直接运行 dumb-alt-tab.exe 即可启动。
+          使用 Alt+Tab / Alt+Shift+Tab 切换，松开 Alt 确认，Esc 取消。
+          按 Ctrl+Alt+Shift+Q 退出常驻进程。
+          
+          这是未签名的普通用户版本，不包含 UIAccess 权限。
+          EOF
+          cd dist
+          zip -9 ../dumb-alt-tab-portable-windows-x64.zip dumb-alt-tab.exe README.txt 运行说明.txt
+
+      - name: Upload runnable executable and ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: dumb-alt-tab-portable-windows-x64
+          path: |
+            dist/dumb-alt-tab.exe
+            dumb-alt-tab-portable-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
