@@ -401,7 +401,11 @@ static HICON LoadWindowIcon(HWND hwnd) {
 static void ClearTasks(void) {
     for (int i = 0; i < g_taskCount; ++i) {
         if (g_tasks[i].thumbnail) {
-            DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+            HRESULT hr = DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+            WCHAR detail[128];
+            swprintf(detail, COUNT_OF(detail), L"ClearTasks DwmUnregisterThumbnail hr=0x%08lx",
+                     (unsigned long)hr);
+            LogThumbnailEvent(L"DWM_THUMBNAIL_UNREGISTER_CLEAR", g_tasks[i].hwnd, detail);
             g_tasks[i].thumbnail = NULL;
         }
         if (g_tasks[i].icon) {
@@ -672,9 +676,13 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     }
 
     HDC screen = GetDC(NULL);
-    if (!screen) return result;
+    if (!screen) {
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"GetDC(NULL) failed");
+        return result;
+    }
     HDC memory = CreateCompatibleDC(screen);
     if (!memory) {
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"CreateCompatibleDC failed");
         ReleaseDC(NULL, screen);
         return result;
     }
@@ -692,6 +700,7 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS,
                                       &pixels, NULL, 0);
     if (!bitmap || !pixels) {
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"CreateDIBSection failed");
         if (bitmap) DeleteObject(bitmap);
         DeleteDC(memory);
         ReleaseDC(NULL, screen);
@@ -823,7 +832,11 @@ static void UpdateTaskThumbnails(const Layout *layout) {
         TaskItem *task = &g_tasks[i];
         if (!IsWindow(task->hwnd) || IsIconic(task->hwnd)) {
             if (task->thumbnail) {
-                DwmUnregisterThumbnail(task->thumbnail);
+                HRESULT hr = DwmUnregisterThumbnail(task->thumbnail);
+                WCHAR detail[128];
+                swprintf(detail, COUNT_OF(detail), L"minimized/invalid source; unregister hr=0x%08lx",
+                         (unsigned long)hr);
+                LogThumbnailEvent(L"DWM_THUMBNAIL_UNREGISTER_MINIMIZED", task->hwnd, detail);
                 task->thumbnail = NULL;
             }
             continue;
@@ -1193,7 +1206,12 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
             if (g_overlayVisible) {
                 for (int i = 0; i < g_taskCount; ++i) {
                     if (g_tasks[i].hwnd == hwnd && g_tasks[i].thumbnail) {
-                        DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+                        HRESULT hr = DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+                        WCHAR detail[128];
+                        swprintf(detail, COUNT_OF(detail),
+                                 L"location-change thumbnail unregister hr=0x%08lx",
+                                 (unsigned long)hr);
+                        LogThumbnailEvent(L"DWM_THUMBNAIL_UNREGISTER_LOCATION_CHANGE", hwnd, detail);
                         g_tasks[i].thumbnail = NULL;
                         PositionOverlay();
                         break;
@@ -1466,6 +1484,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE previousInstance,
         MessageBoxW(NULL, L"Could not create the Alt-Tab overlay window.", L"dumb-alt-tab", MB_OK | MB_ICONERROR);
         return 1;
     }
+    LogThumbnailEvent(L"THUMBNAIL_LOG_STARTED", NULL,
+                      L"logging to %LOCALAPPDATA%\\dumb-alt-tab\\thumbnail.log");
 
     if (!StartCaptureWorker()) {
         /* The selector remains usable with DWM thumbnails and icons if the
