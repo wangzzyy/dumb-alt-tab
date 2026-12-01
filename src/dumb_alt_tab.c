@@ -64,12 +64,16 @@
 #define MUTEX_NAME L"Local\\DumbAltTabSingleton"
 #define SELECTOR_DELAY_MS 100
 #define TIMER_SHOW_SELECTOR 1
+#define TIMER_CAPTURE_REFRESH 2
+#define CAPTURE_REFRESH_MS 750
 
 #define WM_APP_ALTTAB   (WM_APP + 1)
 #define WM_APP_ALTUP    (WM_APP + 2)
 #define WM_APP_CANCEL   (WM_APP + 3)
 #define WM_APP_REPAINT  (WM_APP + 4)
 #define WM_APP_QUITAPP  (WM_APP + 5)
+#define WM_APP_CAPTURE_READY (WM_APP + 6)
+#define WM_APP_CAPTURE_REQUEST (WM_APP + 7)
 
 typedef BOOL (WINAPI *SetProcessDpiAwarenessContextFn)(HANDLE);
 typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
@@ -80,6 +84,10 @@ typedef struct TaskItem {
     HWND hwnd;
     HICON icon;
     HTHUMBNAIL thumbnail;
+    HBITMAP capturedFrame;
+    int captureWidth;
+    int captureHeight;
+    bool capturePending;
     WCHAR title[256];
 } TaskItem;
 
@@ -106,6 +114,9 @@ static DWORD g_hookThreadId;
 static HHOOK g_keyboardHook;
 static HANDLE g_hookReadyEvent;
 static HANDLE g_hookThread;
+static HANDLE g_captureThread;
+static DWORD g_captureThreadId;
+static HANDLE g_captureReadyEvent;
 static HANDLE g_singleInstanceMutex;
 static HWINEVENTHOOK g_foregroundHook;
 static HWINEVENTHOOK g_minimizeHook;
@@ -392,6 +403,10 @@ static void ClearTasks(void) {
         if (g_tasks[i].icon) {
             DestroyIcon(g_tasks[i].icon);
         }
+        if (g_tasks[i].capturedFrame) {
+            DeleteObject(g_tasks[i].capturedFrame);
+            g_tasks[i].capturedFrame = NULL;
+        }
     }
     ZeroMemory(g_tasks, sizeof(g_tasks));
     g_taskCount = 0;
@@ -431,6 +446,10 @@ static void AddTask(HWND hwnd) {
     g_tasks[g_taskCount].hwnd = hwnd;
     g_tasks[g_taskCount].icon = NULL;
     g_tasks[g_taskCount].thumbnail = NULL;
+    g_tasks[g_taskCount].capturedFrame = NULL;
+    g_tasks[g_taskCount].captureWidth = 0;
+    g_tasks[g_taskCount].captureHeight = 0;
+    g_tasks[g_taskCount].capturePending = false;
     g_tasks[g_taskCount].title[0] = L'\\0';
     GetWindowTextW(hwnd, g_tasks[g_taskCount].title, COUNT_OF(g_tasks[g_taskCount].title));
     if (!g_tasks[g_taskCount].title[0]) {
@@ -562,23 +581,169 @@ static bool IsWindowOutsideVirtualScreen(HWND hwnd) {
            windowRect.bottom <= top || windowRect.top >= bottom;
 }
 
-static void UpdateTaskThumbnails(const Layout *layout) {
-    if (!g_overlay || !layout) return;
+typedef struct CaptureResult {
+    HWND hwnd;
+    HBITMAP bitmap;
+    int width;
+    int height;
+} CaptureResult;
 
-    /* Windows fully outside the virtual desktop can have a stale DWM
-       redirection surface. Flush composition, then rebuild those thumbnail
-       registrations when the selector opens instead of reusing the stale one. */
-    bool hasOffscreenWindow = false;
-    for (int i = 0; i < g_taskCount; ++i) {
-        if (IsWindow(g_tasks[i].hwnd) && !IsIconic(g_tasks[i].hwnd) &&
-            IsWindowOutsideVirtualScreen(g_tasks[i].hwnd)) {
-            hasOffscreenWindow = true;
-            break;
+/* PrintWindow can wait on an unresponsive target. It therefore runs only on
+   this dedicated worker thread, never on the keyboard-hook or UI thread. */
+static CaptureResult *CaptureWindowFrame(HWND hwnd) {
+    CaptureResult *result = (CaptureResult *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
+    if (!result) return NULL;
+    result->hwnd = hwnd;
+
+    RECT rect;
+    if (!IsWindow(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rect)) {
+        return result;
+    }
+
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        (uint64_t)width * (uint64_t)height > 16000000ULL) {
+        return result;
+    }
+
+    HDC screen = GetDC(NULL);
+    if (!screen) return result;
+    HDC memory = CreateCompatibleDC(screen);
+    if (!memory) {
+        ReleaseDC(NULL, screen);
+        return result;
+    }
+
+    BITMAPINFO info;
+    ZeroMemory(&info, sizeof(info));
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void *pixels = NULL;
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS,
+                                      &pixels, NULL, 0);
+    if (!bitmap || !pixels) {
+        if (bitmap) DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(NULL, screen);
+        return result;
+    }
+
+    HGDIOBJ previous = SelectObject(memory, bitmap);
+    ZeroMemory(pixels, (SIZE_T)width * (SIZE_T)height * 4);
+    BOOL painted = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
+    if (!painted) {
+        painted = PrintWindow(hwnd, memory, 0);
+    }
+
+    SelectObject(memory, previous);
+    DeleteDC(memory);
+    ReleaseDC(NULL, screen);
+
+    if (painted) {
+        result->bitmap = bitmap;
+        result->width = width;
+        result->height = height;
+    } else {
+        DeleteObject(bitmap);
+    }
+    return result;
+}
+
+static DWORD WINAPI CaptureWorkerProc(void *context) {
+    (void)context;
+    g_captureThreadId = GetCurrentThreadId();
+    MSG message;
+    PeekMessageW(&message, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+    if (g_captureReadyEvent) SetEvent(g_captureReadyEvent);
+
+    while (GetMessageW(&message, NULL, 0, 0) > 0) {
+        if (message.message == WM_APP_CAPTURE_REQUEST) {
+            CaptureResult *result = CaptureWindowFrame((HWND)message.wParam);
+            if (result && (!g_overlay ||
+                !PostMessageW(g_overlay, WM_APP_CAPTURE_READY, 0, (LPARAM)result))) {
+                if (result->bitmap) DeleteObject(result->bitmap);
+                HeapFree(GetProcessHeap(), 0, result);
+            }
         }
     }
-    if (hasOffscreenWindow) {
-        DwmFlush();
+    return 0;
+}
+
+static bool StartCaptureWorker(void) {
+    g_captureReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_captureReadyEvent) return false;
+    g_captureThread = CreateThread(NULL, 0, CaptureWorkerProc, NULL, 0, NULL);
+    if (!g_captureThread) return false;
+    if (WaitForSingleObject(g_captureReadyEvent, 2000) != WAIT_OBJECT_0) {
+        return false;
     }
+    return g_captureThreadId != 0;
+}
+
+static void StopCaptureWorker(void) {
+    if (g_captureThreadId) {
+        PostThreadMessageW(g_captureThreadId, WM_QUIT, 0, 0);
+    }
+    if (g_captureThread) {
+        /* A target can hang inside PrintWindow. Never block application exit
+           waiting for that target's window thread. */
+        WaitForSingleObject(g_captureThread, 250);
+        CloseHandle(g_captureThread);
+        g_captureThread = NULL;
+    }
+    if (g_captureReadyEvent) {
+        CloseHandle(g_captureReadyEvent);
+        g_captureReadyEvent = NULL;
+    }
+    g_captureThreadId = 0;
+}
+
+static void RequestOffscreenCaptures(void) {
+    if (!g_captureThreadId || !g_overlayVisible) return;
+    for (int i = 0; i < g_taskCount; ++i) {
+        TaskItem *task = &g_tasks[i];
+        if (!IsWindow(task->hwnd) || IsIconic(task->hwnd) ||
+            !IsWindowOutsideVirtualScreen(task->hwnd) || task->capturePending) {
+            continue;
+        }
+        task->capturePending = true;
+        if (!PostThreadMessageW(g_captureThreadId, WM_APP_CAPTURE_REQUEST,
+                                (WPARAM)task->hwnd, 0)) {
+            task->capturePending = false;
+        }
+    }
+}
+
+static void AcceptCaptureResult(CaptureResult *result) {
+    if (!result) return;
+    for (int i = 0; i < g_taskCount; ++i) {
+        TaskItem *task = &g_tasks[i];
+        if (task->hwnd != result->hwnd) continue;
+        task->capturePending = false;
+        if (result->bitmap && IsWindow(task->hwnd) && !IsIconic(task->hwnd) &&
+            IsWindowOutsideVirtualScreen(task->hwnd)) {
+            if (task->capturedFrame) DeleteObject(task->capturedFrame);
+            task->capturedFrame = result->bitmap;
+            task->captureWidth = result->width;
+            task->captureHeight = result->height;
+            result->bitmap = NULL;
+            InvalidateRect(g_overlay, NULL, FALSE);
+        }
+        break;
+    }
+    if (result->bitmap) DeleteObject(result->bitmap);
+    HeapFree(GetProcessHeap(), 0, result);
+}
+
+static void UpdateTaskThumbnails(const Layout *layout) {
+    if (!g_overlay || !layout) return;
 
     for (int i = 0; i < g_taskCount; ++i) {
         TaskItem *task = &g_tasks[i];
@@ -590,10 +755,20 @@ static void UpdateTaskThumbnails(const Layout *layout) {
             continue;
         }
 
-        /* Re-register off-desktop sources on every selector opening. DWM may
-           otherwise keep presenting the last redirected frame for an
-           occluded/off-screen top-level window. */
-        if (task->thumbnail && IsWindowOutsideVirtualScreen(task->hwnd)) {
+        /* DWM can freeze the redirected surface for windows outside the
+           virtual desktop. Use the asynchronously captured PrintWindow frame
+           for those sources instead of showing a stale DWM thumbnail. */
+        if (IsWindowOutsideVirtualScreen(task->hwnd)) {
+            if (task->thumbnail) {
+                DwmUnregisterThumbnail(task->thumbnail);
+                task->thumbnail = NULL;
+            }
+            continue;
+        }
+
+        if (task->thumbnail && !IsWindowOutsideVirtualScreen(task->hwnd)) {
+            /* The source has returned to the desktop: discard its old
+               registration so the regular DWM thumbnail can resume. */
             DwmUnregisterThumbnail(task->thumbnail);
             task->thumbnail = NULL;
         }
@@ -644,6 +819,8 @@ static void ShowSelectorNow(void) {
     LoadTaskIcons();
     g_overlayVisible = true;
     PositionOverlay();
+    RequestOffscreenCaptures();
+    SetTimer(g_overlay, TIMER_CAPTURE_REFRESH, CAPTURE_REFRESH_MS, NULL);
     InvalidateRect(g_overlay, NULL, FALSE);
 }
 
@@ -691,7 +868,21 @@ static void DrawOverlay(HDC hdc, const RECT *client) {
         RoundRect(memDc, card.left, card.top, card.right, card.bottom,
                   ScaleForDpi(8, (UINT)layout.dpi), ScaleForDpi(8, (UINT)layout.dpi));
 
-        if (!g_tasks[i].thumbnail || IsIconic(g_tasks[i].hwnd)) {
+        bool offscreen = IsWindow(g_tasks[i].hwnd) &&
+                         IsWindowOutsideVirtualScreen(g_tasks[i].hwnd);
+        if (offscreen && g_tasks[i].capturedFrame &&
+            g_tasks[i].captureWidth > 0 && g_tasks[i].captureHeight > 0) {
+            HDC captureDc = CreateCompatibleDC(memDc);
+            if (captureDc) {
+                HGDIOBJ oldCapture = SelectObject(captureDc, g_tasks[i].capturedFrame);
+                SetStretchBltMode(memDc, HALFTONE);
+                StretchBlt(memDc, x, y, layout.cardWidth, layout.thumbHeight,
+                           captureDc, 0, 0, g_tasks[i].captureWidth,
+                           g_tasks[i].captureHeight, SRCCOPY);
+                SelectObject(captureDc, oldCapture);
+                DeleteDC(captureDc);
+            }
+        } else if (!g_tasks[i].thumbnail || IsIconic(g_tasks[i].hwnd)) {
             HICON icon = g_tasks[i].icon ? g_tasks[i].icon : LoadIconW(NULL, IDI_APPLICATION);
             int ix = x + (layout.cardWidth - layout.icon) / 2;
             int iy = y + max(0, (layout.thumbHeight - layout.icon) / 2);
@@ -721,6 +912,7 @@ static void DrawOverlay(HDC hdc, const RECT *client) {
 static void HideOverlay(void) {
     if (g_overlay) {
         KillTimer(g_overlay, TIMER_SHOW_SELECTOR);
+        KillTimer(g_overlay, TIMER_CAPTURE_REFRESH);
         if (g_overlayVisible) {
             ShowWindow(g_overlay, SW_HIDE);
         }
@@ -936,7 +1128,14 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
             }
             return 0;
+        case WM_APP_CAPTURE_READY:
+            AcceptCaptureResult((CaptureResult *)lParam);
+            return 0;
         case WM_TIMER:
+            if (wParam == TIMER_CAPTURE_REFRESH) {
+                RequestOffscreenCaptures();
+                return 0;
+            }
             if (wParam == TIMER_SHOW_SELECTOR) {
                 if (g_switching) {
                     ShowSelectorNow();
@@ -1169,6 +1368,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE previousInstance,
         return 1;
     }
 
+    if (!StartCaptureWorker()) {
+        /* The selector remains usable with DWM thumbnails and icons if the
+           optional background capture worker cannot be started. */
+    }
+
     InstallWinEventHooks();
     if (!StartKeyboardHook()) {
         MessageBoxW(NULL, L"Could not install the low-level keyboard hook.", L"dumb-alt-tab", MB_OK | MB_ICONERROR);
@@ -1180,6 +1384,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE previousInstance,
     int result = RunMessageLoop();
 
     StopKeyboardHook();
+    StopCaptureWorker();
     UninstallWinEventHooks();
     ClearTasks();
 
