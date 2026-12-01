@@ -686,6 +686,7 @@ typedef struct ChromeChildProbe {
     HWND parent;
     unsigned int totalChildren;
     unsigned int renderWidgetCount;
+    unsigned int intermediateD3DCount;
 } ChromeChildProbe;
 
 static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
@@ -706,14 +707,17 @@ static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
              rect.left, rect.top, rect.right, rect.bottom);
     LogThumbnailEvent(L"CHROME_CHILD_WINDOW", hwnd, detail);
 
-    if (lstrcmpW(className, L"Chrome_RenderWidgetHostHWND") == 0 &&
-        probe->renderWidgetCount < 8) {
-        ++probe->renderWidgetCount;
+    bool isRenderer = lstrcmpW(className, L"Chrome_RenderWidgetHostHWND") == 0;
+    bool isIntermediateD3D = lstrcmpW(className, L"Intermediate D3D Window") == 0;
+    if ((isRenderer && probe->renderWidgetCount < 8) ||
+        (isIntermediateD3D && probe->intermediateD3DCount < 8)) {
+        if (isRenderer) ++probe->renderWidgetCount;
+        if (isIntermediateD3D) ++probe->intermediateD3DCount;
         /* Probe the renderer surface independently. This is diagnostic only:
            it does not replace the currently displayed top-level capture. */
         RECT childRect;
         if (!GetWindowRect(hwnd, &childRect)) {
-            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
+            LogThumbnailEvent(L"CHROME_SURFACE_PROBE_FAILED", hwnd,
                               L"GetWindowRect failed");
             return TRUE;
         }
@@ -724,7 +728,7 @@ static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
             WCHAR invalid[160];
             swprintf(invalid, COUNT_OF(invalid),
                      L"renderer dimensions rejected: %d x %d", width, height);
-            LogThumbnailEvent(L"CHROME_RENDER_PROBE_SKIP", hwnd, invalid);
+            LogThumbnailEvent(L"CHROME_SURFACE_PROBE_SKIP", hwnd, invalid);
             return TRUE;
         }
 
@@ -743,8 +747,8 @@ static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
             ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, NULL, 0)
             : NULL;
         if (!screen || !memory || !bitmap || !pixels) {
-            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
-                              L"could not allocate renderer probe DIB");
+            LogThumbnailEvent(L"CHROME_SURFACE_PROBE_FAILED", hwnd,
+                              L"could not allocate child surface probe DIB");
             if (bitmap) DeleteObject(bitmap);
             if (memory) DeleteDC(memory);
             if (screen) ReleaseDC(NULL, screen);
@@ -767,13 +771,16 @@ static BOOL CALLBACK EnumChromeChildProc(HWND hwnd, LPARAM parameter) {
                 (unsigned int)(((uint64_t)nearBlack * 1000ULL) / pixelCount);
             WCHAR result[256];
             swprintf(result, COUNT_OF(result),
-                     L"renderer PrintWindow delivered; parent=0x%p size=%d x %d hash=0x%016llx near_black_permille=%u",
+                     L"surface=%ls PrintWindow delivered; parent=0x%p size=%d x %d hash=0x%016llx near_black_permille=%u",
+                     isRenderer ? L"renderer" : L"intermediate-d3d",
                      probe->parent, width, height,
                      (unsigned long long)hash, blackPermille);
-            LogThumbnailEvent(L"CHROME_RENDER_PROBE_SUCCESS", hwnd, result);
+            LogThumbnailEvent(isRenderer ? L"CHROME_RENDER_PROBE_SUCCESS" :
+                              L"CHROME_D3D_PROBE_SUCCESS", hwnd, result);
         } else {
-            LogThumbnailEvent(L"CHROME_RENDER_PROBE_FAILED", hwnd,
-                              L"PrintWindow failed for renderer child");
+            LogThumbnailEvent(isRenderer ? L"CHROME_RENDER_PROBE_FAILED" :
+                              L"CHROME_D3D_PROBE_FAILED", hwnd,
+                              L"PrintWindow failed for child surface");
         }
         DeleteObject(bitmap);
     }
@@ -787,8 +794,8 @@ static void ProbeChromeChildWindows(HWND hwnd) {
     EnumChildWindows(hwnd, EnumChromeChildProc, (LPARAM)&probe);
     WCHAR detail[160];
     swprintf(detail, COUNT_OF(detail),
-             L"enumeration complete; descendants=%u renderer_children=%u",
-             probe.totalChildren, probe.renderWidgetCount);
+             L"enumeration complete; descendants=%u renderer_children=%u intermediate_d3d_children=%u",
+             probe.totalChildren, probe.renderWidgetCount, probe.intermediateD3DCount);
     LogThumbnailEvent(L"CHROME_CHILD_ENUM_COMPLETE", hwnd, detail);
 }
 
