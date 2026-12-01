@@ -79,6 +79,8 @@ typedef VOID (WINAPI *SwitchToThisWindowFn)(HWND, BOOL);
 typedef struct TaskItem {
     HWND hwnd;
     HICON icon;
+    HTHUMBNAIL thumbnail;
+    WCHAR title[256];
 } TaskItem;
 
 typedef struct Layout {
@@ -86,6 +88,10 @@ typedef struct Layout {
     int icon;
     int pad;
     int gap;
+    int cardWidth;
+    int cardHeight;
+    int thumbHeight;
+    int titleHeight;
     int cell;
     int outer;
     int columns;
@@ -378,6 +384,10 @@ static HICON LoadWindowIcon(HWND hwnd) {
 
 static void ClearTasks(void) {
     for (int i = 0; i < g_taskCount; ++i) {
+        if (g_tasks[i].thumbnail) {
+            DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+            g_tasks[i].thumbnail = NULL;
+        }
         if (g_tasks[i].icon) {
             DestroyIcon(g_tasks[i].icon);
         }
@@ -419,6 +429,12 @@ static void AddTask(HWND hwnd) {
     if (g_taskCount >= MAX_TASKS || TaskListContains(hwnd) || !IsAltTabWindow(hwnd)) return;
     g_tasks[g_taskCount].hwnd = hwnd;
     g_tasks[g_taskCount].icon = NULL;
+    g_tasks[g_taskCount].thumbnail = NULL;
+    g_tasks[g_taskCount].title[0] = L'\\0';
+    GetWindowTextW(hwnd, g_tasks[g_taskCount].title, COUNT_OF(g_tasks[g_taskCount].title));
+    if (!g_tasks[g_taskCount].title[0]) {
+        lstrcpyW(g_tasks[g_taskCount].title, L"Untitled window");
+    }
     ++g_taskCount;
 }
 
@@ -501,26 +517,87 @@ static Layout ComputeLayout(void) {
 
     RECT work = CurrentMonitorWorkArea();
     UINT dpi = DpiForWindowSafe(g_overlay);
-    int iconMetric = SystemMetricForDpiSafe(SM_CXICON, dpi);
-    int maxWidth = max(ScaleForDpi(240, dpi), (work.right - work.left) * 4 / 5);
+    int workWidth = work.right - work.left;
+    int workHeight = work.bottom - work.top;
+    int maxWidth = max(ScaleForDpi(240, dpi), workWidth * 4 / 5);
 
     layout.dpi = (int)dpi;
-    layout.icon = max(ScaleForDpi(32, dpi), iconMetric);
+    layout.icon = max(ScaleForDpi(32, dpi), SystemMetricForDpiSafe(SM_CXICON, dpi));
     layout.pad = ScaleForDpi(8, dpi);
-    layout.gap = ScaleForDpi(4, dpi);
-    layout.outer = ScaleForDpi(8, dpi);
-    layout.cell = layout.icon + layout.pad * 2;
-    layout.columns = g_taskCount ? max(1, min(g_taskCount, max(1, (maxWidth - layout.outer * 2) / layout.cell))) : 1;
-    layout.rows = g_taskCount ? ((g_taskCount + layout.columns - 1) / layout.columns) : 1;
+    layout.gap = ScaleForDpi(8, dpi);
+    layout.outer = ScaleForDpi(12, dpi);
+    layout.cardWidth = ScaleForDpi(220, dpi);
+    layout.thumbHeight = ScaleForDpi(124, dpi);
+    layout.titleHeight = ScaleForDpi(32, dpi);
+    layout.cardHeight = layout.thumbHeight + layout.titleHeight;
+    layout.cell = layout.cardWidth;
+    layout.columns = g_taskCount
+        ? max(1, min(g_taskCount, max(1, (maxWidth - layout.outer * 2 + layout.gap) /
+                                          (layout.cardWidth + layout.gap))))
+        : 1;
+    layout.rows = g_taskCount ? (g_taskCount + layout.columns - 1) / layout.columns : 1;
 
-    int width = layout.outer * 2 + layout.columns * layout.cell;
-    int height = layout.outer * 2 + layout.rows * layout.cell;
-    layout.bounds.left = work.left + ((work.right - work.left) - width) / 2;
-    layout.bounds.top = work.top + ((work.bottom - work.top) - height) / 2;
+    int width = layout.outer * 2 + layout.columns * layout.cardWidth +
+                max(0, layout.columns - 1) * layout.gap;
+    int height = layout.outer * 2 + layout.rows * layout.cardHeight +
+                 max(0, layout.rows - 1) * layout.gap;
+    if (height > workHeight - ScaleForDpi(24, dpi)) {
+        layout.rows = max(1, (workHeight - ScaleForDpi(24, dpi) -
+                              layout.outer * 2 + layout.gap) /
+                             (layout.cardHeight + layout.gap));
+        layout.cardHeight = max(ScaleForDpi(70, dpi),
+                                (workHeight - ScaleForDpi(24, dpi) -
+                                 layout.outer * 2 - (layout.rows - 1) * layout.gap) /
+                                layout.rows);
+        layout.thumbHeight = max(ScaleForDpi(48, dpi), layout.cardHeight - layout.titleHeight);
+        height = layout.outer * 2 + layout.rows * layout.cardHeight +
+                 max(0, layout.rows - 1) * layout.gap;
+    }
+    layout.bounds.left = work.left + (workWidth - width) / 2;
+    layout.bounds.top = work.top + (workHeight - height) / 2;
     layout.bounds.right = layout.bounds.left + width;
     layout.bounds.bottom = layout.bounds.top + height;
-
     return layout;
+}
+
+static void UpdateTaskThumbnails(const Layout *layout) {
+    if (!g_overlay || !layout) return;
+    for (int i = 0; i < g_taskCount; ++i) {
+        TaskItem *task = &g_tasks[i];
+        if (!IsWindow(task->hwnd) || IsIconic(task->hwnd)) {
+            if (task->thumbnail) {
+                DwmUnregisterThumbnail(task->thumbnail);
+                task->thumbnail = NULL;
+            }
+            continue;
+        }
+        if (!task->thumbnail &&
+            FAILED(DwmRegisterThumbnail(g_overlay, task->hwnd, &task->thumbnail))) {
+            task->thumbnail = NULL;
+        }
+        if (!task->thumbnail) continue;
+
+        int row = i / layout->columns;
+        int col = i % layout->columns;
+        RECT destination = {
+            layout->outer + col * (layout->cardWidth + layout->gap),
+            layout->outer + row * (layout->cardHeight + layout->gap),
+            layout->outer + col * (layout->cardWidth + layout->gap) + layout->cardWidth,
+            layout->outer + row * (layout->cardHeight + layout->gap) + layout->thumbHeight
+        };
+        DWM_THUMBNAIL_PROPERTIES props;
+        ZeroMemory(&props, sizeof(props));
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
+                        DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+        props.rcDestination = destination;
+        props.fVisible = TRUE;
+        props.opacity = 255;
+        props.fSourceClientAreaOnly = FALSE;
+        if (FAILED(DwmUpdateThumbnailProperties(task->thumbnail, &props))) {
+            DwmUnregisterThumbnail(task->thumbnail);
+            task->thumbnail = NULL;
+        }
+    }
 }
 
 static void PositionOverlay(void) {
@@ -531,6 +608,7 @@ static void PositionOverlay(void) {
                  layout.bounds.right - layout.bounds.left,
                  layout.bounds.bottom - layout.bounds.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateTaskThumbnails(&layout);
 }
 
 static void ShowSelectorNow(void) {
@@ -562,32 +640,42 @@ static void DrawOverlay(HDC hdc, const RECT *client) {
     RoundRect(memDc, local.left, local.top, local.right, local.bottom,
               ScaleForDpi(10, (UINT)layout.dpi), ScaleForDpi(10, (UINT)layout.dpi));
 
+    SetBkMode(memDc, TRANSPARENT);
+    SetTextColor(memDc, RGB(238, 238, 238));
+    HFONT font = CreateFontW(-ScaleForDpi(13, (UINT)layout.dpi), 0, 0, 0,
+                             FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HGDIOBJ oldFont = SelectObject(memDc, font);
+
     for (int i = 0; i < g_taskCount; ++i) {
         int row = i / layout.columns;
         int col = i % layout.columns;
-        RECT cell;
-        cell.left = layout.outer + col * layout.cell;
-        cell.top = layout.outer + row * layout.cell;
-        cell.right = cell.left + layout.cell;
-        cell.bottom = cell.top + layout.cell;
+        int x = layout.outer + col * (layout.cardWidth + layout.gap);
+        int y = layout.outer + row * (layout.cardHeight + layout.gap);
+        RECT card = { x, y, x + layout.cardWidth, y + layout.cardHeight };
+        RECT title = { x + ScaleForDpi(8, (UINT)layout.dpi),
+                       y + layout.thumbHeight,
+                       x + layout.cardWidth - ScaleForDpi(8, (UINT)layout.dpi),
+                       y + layout.cardHeight };
 
-        if (i == g_selectedIndex) {
-            SelectObject(memDc, selectedPen);
-            SelectObject(memDc, selected);
-            RoundRect(memDc, cell.left + layout.gap, cell.top + layout.gap,
-                      cell.right - layout.gap, cell.bottom - layout.gap,
-                      ScaleForDpi(8, (UINT)layout.dpi), ScaleForDpi(8, (UINT)layout.dpi));
-        } else {
-            SelectObject(memDc, borderPen);
-            SelectObject(memDc, border);
-            FrameRect(memDc, &cell, border);
+        SelectObject(memDc, i == g_selectedIndex ? selectedPen : borderPen);
+        SelectObject(memDc, i == g_selectedIndex ? selected : background);
+        RoundRect(memDc, card.left, card.top, card.right, card.bottom,
+                  ScaleForDpi(8, (UINT)layout.dpi), ScaleForDpi(8, (UINT)layout.dpi));
+
+        if (!g_tasks[i].thumbnail || IsIconic(g_tasks[i].hwnd)) {
+            HICON icon = g_tasks[i].icon ? g_tasks[i].icon : LoadIconW(NULL, IDI_APPLICATION);
+            int ix = x + (layout.cardWidth - layout.icon) / 2;
+            int iy = y + max(0, (layout.thumbHeight - layout.icon) / 2);
+            DrawIconEx(memDc, ix, iy, icon, layout.icon, layout.icon, 0, NULL, DI_NORMAL);
         }
-
-        HICON icon = g_tasks[i].icon ? g_tasks[i].icon : LoadIconW(NULL, IDI_APPLICATION);
-        int x = cell.left + (layout.cell - layout.icon) / 2;
-        int y = cell.top + (layout.cell - layout.icon) / 2;
-        DrawIconEx(memDc, x, y, icon, layout.icon, layout.icon, 0, NULL, DI_NORMAL);
+        DrawTextW(memDc, g_tasks[i].title, -1, &title,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
+
+    SelectObject(memDc, oldFont);
+    DeleteObject(font);
 
     BitBlt(hdc, 0, 0, local.right - local.left, local.bottom - local.top, memDc, 0, 0, SRCCOPY);
 
