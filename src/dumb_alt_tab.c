@@ -86,6 +86,7 @@ typedef struct TaskItem {
     HICON icon;
     HTHUMBNAIL thumbnail;
     HBITMAP capturedFrame;
+    HWND captureSource;
     int captureWidth;
     int captureHeight;
     uint64_t captureHashes[3];
@@ -458,6 +459,7 @@ static void AddTask(HWND hwnd) {
     g_tasks[g_taskCount].icon = NULL;
     g_tasks[g_taskCount].thumbnail = NULL;
     g_tasks[g_taskCount].capturedFrame = NULL;
+    g_tasks[g_taskCount].captureSource = NULL;
     g_tasks[g_taskCount].captureWidth = 0;
     g_tasks[g_taskCount].captureHeight = 0;
     g_tasks[g_taskCount].capturePending = false;
@@ -648,6 +650,7 @@ static bool IsWindowOutsideVirtualScreen(HWND hwnd) {
 
 typedef struct CaptureResult {
     HWND hwnd;
+    HWND sourceHwnd;
     HBITMAP bitmap;
     int width;
     int height;
@@ -799,19 +802,87 @@ static void ProbeChromeChildWindows(HWND hwnd) {
     LogThumbnailEvent(L"CHROME_CHILD_ENUM_COMPLETE", hwnd, detail);
 }
 
+
+typedef struct D3DSurfaceSearch {
+    HWND best;
+    uint64_t bestArea;
+    unsigned int candidates;
+} D3DSurfaceSearch;
+
+static BOOL CALLBACK FindD3DSurfaceProc(HWND child, LPARAM parameter) {
+    D3DSurfaceSearch *search = (D3DSurfaceSearch *)parameter;
+    if (!search || !IsWindow(child) || !IsWindowVisible(child)) return TRUE;
+    WCHAR className[128] = L"";
+    if (!GetClassNameW(child, className, COUNT_OF(className)) ||
+        lstrcmpW(className, L"Intermediate D3D Window") != 0) return TRUE;
+
+    RECT rect;
+    if (!GetWindowRect(child, &rect)) return TRUE;
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        (uint64_t)width * (uint64_t)height > 16000000ULL) return TRUE;
+
+    uint64_t area = (uint64_t)width * (uint64_t)height;
+    ++search->candidates;
+    if (area > search->bestArea) {
+        search->best = child;
+        search->bestArea = area;
+    }
+    return TRUE;
+}
+
+/* Chromium-based browsers often place the accelerated page surface in a
+   visible Intermediate D3D Window owned by the GPU process. Capture that
+   child directly; do not disturb the parent window's position or activation. */
+static HWND FindChromiumD3DSurface(HWND hwnd) {
+    WCHAR className[128] = L"";
+    if (!GetClassNameW(hwnd, className, COUNT_OF(className)) ||
+        lstrcmpW(className, L"Chrome_WidgetWin_1") != 0) return hwnd;
+
+    D3DSurfaceSearch search;
+    ZeroMemory(&search, sizeof(search));
+    EnumChildWindows(hwnd, FindD3DSurfaceProc, (LPARAM)&search);
+
+    if (search.best) {
+        WCHAR detail[192];
+        RECT rect;
+        GetWindowRect(search.best, &rect);
+        swprintf(detail, COUNT_OF(detail),
+                 L"selected visible Intermediate D3D Window hwnd=0x%p candidates=%u size=%ld x %ld area=%llu",
+                 search.best, search.candidates,
+                 rect.right - rect.left, rect.bottom - rect.top,
+                 (unsigned long long)search.bestArea);
+        LogThumbnailEvent(L"CHROME_D3D_SURFACE_SELECTED", hwnd, detail);
+        return search.best;
+    }
+
+    LogThumbnailEvent(L"CHROME_D3D_SURFACE_NOT_FOUND", hwnd,
+                      L"no visible Intermediate D3D Window; falling back to top-level PrintWindow");
+    return hwnd;
+}
+
 static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     CaptureResult *result = (CaptureResult *)HeapAlloc(
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
     if (!result) return NULL;
     result->hwnd = hwnd;
+    result->sourceHwnd = hwnd;
     result->method = 0;
 
     LogThumbnailEvent(L"CAPTURE_METHOD_BEGIN", hwnd,
-                      L"starting stable capture method=PrintWindow");
+                      L"starting PrintWindow; Chromium D3D child preferred when available");
 
+    if (!IsWindow(hwnd) || IsIconic(hwnd)) {
+        LogThumbnailEvent(L"PRINTWINDOW_SKIP", hwnd, L"window invalid or minimized");
+        return result;
+    }
+
+    HWND captureHwnd = FindChromiumD3DSurface(hwnd);
+    result->sourceHwnd = captureHwnd;
     RECT rect;
-    if (!IsWindow(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rect)) {
-        LogThumbnailEvent(L"PRINTWINDOW_SKIP", hwnd, L"window invalid, minimized, or GetWindowRect failed");
+    if (!IsWindow(captureHwnd) || !GetWindowRect(captureHwnd, &rect)) {
+        LogThumbnailEvent(L"PRINTWINDOW_SKIP", hwnd, L"capture source invalid or GetWindowRect failed");
         return result;
     }
 
@@ -827,12 +898,12 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
 
     HDC screen = GetDC(NULL);
     if (!screen) {
-        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"GetDC(NULL) failed");
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", captureHwnd, L"GetDC(NULL) failed");
         return result;
     }
     HDC memory = CreateCompatibleDC(screen);
     if (!memory) {
-        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"CreateCompatibleDC failed");
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", captureHwnd, L"CreateCompatibleDC failed");
         ReleaseDC(NULL, screen);
         return result;
     }
@@ -850,7 +921,7 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS,
                                       &pixels, NULL, 0);
     if (!bitmap || !pixels) {
-        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", hwnd, L"CreateDIBSection failed");
+        LogThumbnailEvent(L"PRINTWINDOW_RESOURCE_FAILED", captureHwnd, L"CreateDIBSection failed");
         if (bitmap) DeleteObject(bitmap);
         DeleteDC(memory);
         ReleaseDC(NULL, screen);
@@ -860,16 +931,16 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     HGDIOBJ previous = SelectObject(memory, bitmap);
     SIZE_T pixelCount = (SIZE_T)width * (SIZE_T)height;
     ZeroMemory(pixels, pixelCount * 4);
-    BOOL painted = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
-    if (!painted) painted = PrintWindow(hwnd, memory, 0);
+    BOOL painted = PrintWindow(captureHwnd, memory, PW_RENDERFULLCONTENT);
+    if (!painted) painted = PrintWindow(captureHwnd, memory, 0);
 
     SelectObject(memory, previous);
     DeleteDC(memory);
     ReleaseDC(NULL, screen);
 
     if (!painted) {
-        LogThumbnailEvent(L"CAPTURE_METHOD_FAILED", hwnd,
-                          L"stable method=PrintWindow failed with both flags");
+        LogThumbnailEvent(L"CAPTURE_METHOD_FAILED", captureHwnd,
+                          L"PrintWindow failed with both flags");
         DeleteObject(bitmap);
         return result;
     }
@@ -881,7 +952,7 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     swprintf(detail, COUNT_OF(detail),
              L"method=PrintWindow delivered; frame=%d x %d hash=0x%016llx near_black_permille=%u",
              width, height, (unsigned long long)result->frameHash, blackPermille);
-    LogThumbnailEvent(L"CAPTURE_METHOD_SUCCESS", hwnd, detail);
+    LogThumbnailEvent(L"CAPTURE_METHOD_SUCCESS", captureHwnd, detail);
 
     /* A successful API return with an untouched/black DIB is not a useful
        frame. Keep the last known-good bitmap instead of flashing black. */
@@ -889,7 +960,7 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
         swprintf(detail, COUNT_OF(detail),
                  L"PrintWindow frame rejected: near_black_permille=%u threshold=995 hash=0x%016llx",
                  blackPermille, (unsigned long long)result->frameHash);
-        LogThumbnailEvent(L"CAPTURE_FRAME_REJECTED_BLACK", hwnd, detail);
+        LogThumbnailEvent(L"CAPTURE_FRAME_REJECTED_BLACK", captureHwnd, detail);
         DeleteObject(bitmap);
         return result;
     }
@@ -909,7 +980,6 @@ static DWORD WINAPI CaptureWorkerProc(void *context) {
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         if (message.message == WM_APP_CAPTURE_REQUEST) {
-            ProbeChromeChildWindows((HWND)message.wParam);
             CaptureResult *result = CaptureWindowFrame((HWND)message.wParam);
             if (result && (!g_overlay ||
                 !PostMessageW(g_overlay, WM_APP_CAPTURE_READY, 0, (LPARAM)result))) {
@@ -977,7 +1047,8 @@ static void AcceptCaptureResult(CaptureResult *result) {
         task->capturePending = false;
         if (result->bitmap && IsWindow(task->hwnd) && !IsIconic(task->hwnd) &&
             IsWindowOutsideVirtualScreen(task->hwnd)) {
-            uint64_t previousHash = task->captureHashes[0];
+            bool sameSource = task->captureSource == result->sourceHwnd;
+            uint64_t previousHash = sameSource ? task->captureHashes[0] : 0;
             bool sameFrame = previousHash != 0 && previousHash == result->frameHash;
             WCHAR detail[256];
             if (sameFrame) {
@@ -997,6 +1068,7 @@ static void AcceptCaptureResult(CaptureResult *result) {
                 LogThumbnailEvent(L"CAPTURE_FRAME_CHANGED", task->hwnd, detail);
                 task->unchangedCaptureCounts[0] = 0;
                 task->captureHashes[0] = result->frameHash;
+                task->captureSource = result->sourceHwnd;
                 if (task->capturedFrame) DeleteObject(task->capturedFrame);
                 task->capturedFrame = result->bitmap;
                 task->captureWidth = result->width;
