@@ -90,6 +90,7 @@ typedef struct TaskItem {
     int captureHeight;
     uint64_t captureHash;
     unsigned int unchangedCaptureCount;
+    unsigned int captureMethod;
     bool capturePending;
     bool wasOffscreen;
     WCHAR title[256];
@@ -651,6 +652,7 @@ typedef struct CaptureResult {
     int width;
     int height;
     uint64_t frameHash;
+    unsigned int method;
 } CaptureResult;
 
 /* FNV-1a over the complete top-down 32-bit DIB. This detects whether
@@ -665,14 +667,19 @@ static uint64_t HashCapturedPixels(const void *data, SIZE_T size) {
     return hash;
 }
 
-/* PrintWindow can wait on an unresponsive target. It therefore runs only on
-   this dedicated worker thread, never on the keyboard-hook or UI thread. */
-static CaptureResult *CaptureWindowFrame(HWND hwnd) {
+/* Rotate capture methods per window to compare fresh-pixel behavior.
+   Cross-process painting runs only on this dedicated worker thread. */
+static CaptureResult *CaptureWindowFrame(HWND hwnd, unsigned int method) {
     CaptureResult *result = (CaptureResult *)HeapAlloc(
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
     if (!result) return NULL;
     result->hwnd = hwnd;
-    LogThumbnailEvent(L"PRINTWINDOW_BEGIN", hwnd, L"starting PrintWindow(PW_RENDERFULLCONTENT)");
+    result->method = method % 3;
+    const wchar_t *methodName = result->method == 0 ? L"PrintWindow" :
+                                result->method == 1 ? L"WM_PRINT" : L"WM_PRINTCLIENT";
+    WCHAR beginDetail[160];
+    swprintf(beginDetail, COUNT_OF(beginDetail), L"starting capture method=%ls", methodName);
+    LogThumbnailEvent(L"CAPTURE_METHOD_BEGIN", hwnd, beginDetail);
 
     RECT rect;
     if (!IsWindow(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rect)) {
@@ -724,9 +731,20 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
 
     HGDIOBJ previous = SelectObject(memory, bitmap);
     ZeroMemory(pixels, (SIZE_T)width * (SIZE_T)height * 4);
-    BOOL painted = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
-    if (!painted) {
-        painted = PrintWindow(hwnd, memory, 0);
+    BOOL painted = FALSE;
+    DWORD_PTR messageResult = 0;
+    if (result->method == 0) {
+        painted = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
+        if (!painted) painted = PrintWindow(hwnd, memory, 0);
+    } else {
+        UINT message = result->method == 1 ? WM_PRINT : WM_PRINTCLIENT;
+        LPARAM flags = result->method == 1
+            ? (LPARAM)(PRF_CHECKVISIBLE | PRF_CHILDREN | PRF_CLIENT |
+                       PRF_ERASEBKGND | PRF_NONCLIENT)
+            : (LPARAM)(PRF_CHECKVISIBLE | PRF_CLIENT);
+        painted = SendMessageTimeoutW(hwnd, message, (WPARAM)memory, flags,
+                                      SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000,
+                                      &messageResult) != 0;
     }
 
     SelectObject(memory, previous);
@@ -737,14 +755,17 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
         WCHAR detail[256];
         result->frameHash = HashCapturedPixels(pixels, (SIZE_T)width * (SIZE_T)height * 4);
         swprintf(detail, COUNT_OF(detail),
-                 L"PrintWindow succeeded; frame=%d x %d hash=0x%016llx",
-                 width, height, (unsigned long long)result->frameHash);
-        LogThumbnailEvent(L"PRINTWINDOW_SUCCESS", hwnd, detail);
+                 L"method=%ls delivered; frame=%d x %d hash=0x%016llx message_result=0x%llx",
+                 methodName, width, height, (unsigned long long)result->frameHash,
+                 (unsigned long long)messageResult);
+        LogThumbnailEvent(L"CAPTURE_METHOD_SUCCESS", hwnd, detail);
         result->bitmap = bitmap;
         result->width = width;
         result->height = height;
     } else {
-        LogThumbnailEvent(L"PRINTWINDOW_FAILED", hwnd, L"both PW_RENDERFULLCONTENT and flags=0 returned FALSE");
+        WCHAR detail[192];
+        swprintf(detail, COUNT_OF(detail), L"method=%ls failed or timed out", methodName);
+        LogThumbnailEvent(L"CAPTURE_METHOD_FAILED", hwnd, detail);
         DeleteObject(bitmap);
     }
     return result;
@@ -759,7 +780,8 @@ static DWORD WINAPI CaptureWorkerProc(void *context) {
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         if (message.message == WM_APP_CAPTURE_REQUEST) {
-            CaptureResult *result = CaptureWindowFrame((HWND)message.wParam);
+            CaptureResult *result = CaptureWindowFrame((HWND)message.wParam,
+                                                               (unsigned int)message.lParam);
             if (result && (!g_overlay ||
                 !PostMessageW(g_overlay, WM_APP_CAPTURE_READY, 0, (LPARAM)result))) {
                 if (result->bitmap) DeleteObject(result->bitmap);
@@ -808,11 +830,17 @@ static void RequestOffscreenCaptures(void) {
             continue;
         }
         task->capturePending = true;
-        LogThumbnailEvent(L"CAPTURE_REQUEST", task->hwnd, L"queued offscreen window for background PrintWindow");
+        unsigned int method = task->captureMethod % 3;
+        WCHAR detail[128];
+        swprintf(detail, COUNT_OF(detail), L"queued offscreen capture method=%u (0=PrintWindow, 1=WM_PRINT, 2=WM_PRINTCLIENT)",
+                 method);
+        LogThumbnailEvent(L"CAPTURE_REQUEST", task->hwnd, detail);
         if (!PostThreadMessageW(g_captureThreadId, WM_APP_CAPTURE_REQUEST,
-                                (WPARAM)task->hwnd, 0)) {
+                                (WPARAM)task->hwnd, (LPARAM)method)) {
             task->capturePending = false;
             LogThumbnailEvent(L"CAPTURE_QUEUE_FAILED", task->hwnd, L"PostThreadMessageW failed");
+        } else {
+            task->captureMethod = (method + 1) % 3;
         }
     }
 }
@@ -831,14 +859,14 @@ static void AcceptCaptureResult(CaptureResult *result) {
             if (sameFrame) {
                 ++task->unchangedCaptureCount;
                 swprintf(detail, COUNT_OF(detail),
-                         L"frame unchanged; hash=0x%016llx consecutive_unchanged=%u",
-                         (unsigned long long)result->frameHash,
+                         L"method=%u frame unchanged; hash=0x%016llx consecutive_unchanged=%u",
+                         result->method, (unsigned long long)result->frameHash,
                          task->unchangedCaptureCount);
                 LogThumbnailEvent(L"PRINTWINDOW_FRAME_UNCHANGED", task->hwnd, detail);
             } else {
                 swprintf(detail, COUNT_OF(detail),
-                         L"pixels changed/new baseline; old_hash=0x%016llx new_hash=0x%016llx",
-                         (unsigned long long)task->captureHash,
+                         L"method=%u pixels changed/new baseline; old_hash=0x%016llx new_hash=0x%016llx",
+                         result->method, (unsigned long long)task->captureHash,
                          (unsigned long long)result->frameHash);
                 LogThumbnailEvent(L"PRINTWINDOW_FRAME_CHANGED", task->hwnd, detail);
                 task->unchangedCaptureCount = 0;
@@ -848,8 +876,10 @@ static void AcceptCaptureResult(CaptureResult *result) {
             task->captureWidth = result->width;
             task->captureHeight = result->height;
             task->captureHash = result->frameHash;
-            LogThumbnailEvent(L"CAPTURE_APPLIED", task->hwnd,
-                              L"captured bitmap installed for overlay rendering");
+            WCHAR appliedDetail[96];
+            swprintf(appliedDetail, COUNT_OF(appliedDetail),
+                     L"captured bitmap installed; method=%u", result->method);
+            LogThumbnailEvent(L"CAPTURE_APPLIED", task->hwnd, appliedDetail);
             result->bitmap = NULL;
             InvalidateRect(g_overlay, NULL, FALSE);
         } else {
