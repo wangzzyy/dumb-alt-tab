@@ -744,6 +744,67 @@ static HWND FindChromiumD3DSurface(HWND hwnd) {
     return hwnd;
 }
 
+typedef struct TopologyLogState {
+    HWND parent;
+    unsigned int count;
+} TopologyLogState;
+
+static BOOL CALLBACK LogChildTopologyProc(HWND child, LPARAM parameter) {
+    TopologyLogState *state = (TopologyLogState *)parameter;
+    if (!state || state->count >= 24 || !IsWindow(child)) return FALSE;
+
+    RECT rect = {0, 0, 0, 0};
+    GetWindowRect(child, &rect);
+    WCHAR className[128] = L"";
+    GetClassNameW(child, className, COUNT_OF(className));
+    DWORD cloaked = 0;
+    HRESULT cloakHr = DwmGetWindowAttribute(child, DWMWA_CLOAKED,
+                                              &cloaked, sizeof(cloaked));
+    WCHAR detail[320];
+    swprintf(detail, COUNT_OF(detail),
+             L"parent=0x%p visible=%u iconic=%u cloak_hr=0x%08lx cloaked=0x%lx rect=%ld,%ld,%ld,%ld",
+             state->parent, IsWindowVisible(child), IsIconic(child),
+             (unsigned long)cloakHr, (unsigned long)cloaked,
+             rect.left, rect.top, rect.right, rect.bottom);
+    LogThumbnailEvent(L"CAPTURE_TOPOLOGY_CHILD", child, detail);
+    ++state->count;
+    return TRUE;
+}
+
+/* Record each target's generic child-window topology once. This deliberately
+   does not assume Chromium or any particular renderer class; it tells us
+   whether an application exposes a separate visible render child at all. */
+static void LogWindowTopologyOnce(HWND hwnd) {
+    static HWND logged[MAX_TASKS];
+    static unsigned int loggedCount;
+    for (unsigned int i = 0; i < loggedCount; ++i) {
+        if (logged[i] == hwnd) return;
+    }
+    if (loggedCount < MAX_TASKS) logged[loggedCount++] = hwnd;
+
+    DWORD cloaked = 0;
+    HRESULT cloakHr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
+                                             &cloaked, sizeof(cloaked));
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    WCHAR detail[320];
+    swprintf(detail, COUNT_OF(detail),
+             L"visible=%u iconic=%u cloak_hr=0x%08lx cloaked=0x%lx style=0x%llx exstyle=0x%llx",
+             IsWindowVisible(hwnd), IsIconic(hwnd), (unsigned long)cloakHr,
+             (unsigned long)cloaked, (unsigned long long)style,
+             (unsigned long long)exStyle);
+    LogThumbnailEvent(L"CAPTURE_TOPOLOGY_ROOT", hwnd, detail);
+
+    TopologyLogState state;
+    state.parent = hwnd;
+    state.count = 0;
+    EnumChildWindows(hwnd, LogChildTopologyProc, (LPARAM)&state);
+    if (state.count == 0) {
+        LogThumbnailEvent(L"CAPTURE_TOPOLOGY_NO_CHILDREN", hwnd,
+                          L"EnumChildWindows found no child HWNDs");
+    }
+}
+
 static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     CaptureResult *result = (CaptureResult *)HeapAlloc(
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
@@ -760,6 +821,7 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
         return result;
     }
 
+    LogWindowTopologyOnce(hwnd);
     HWND captureHwnd = FindChromiumD3DSurface(hwnd);
     result->sourceHwnd = captureHwnd;
     RECT rect;
