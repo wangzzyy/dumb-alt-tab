@@ -29,6 +29,7 @@
 #include <shellapi.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
@@ -88,6 +89,7 @@ typedef struct TaskItem {
     int captureWidth;
     int captureHeight;
     bool capturePending;
+    bool wasOffscreen;
     WCHAR title[256];
 } TaskItem;
 
@@ -133,6 +135,8 @@ static HWND g_minimizedBack[MAX_TASKS];
 static int g_minimizedBackCount;
 static bool g_overlayVisible;
 static bool g_switching;
+
+static void LogThumbnailEvent(const wchar_t *event, HWND hwnd, const wchar_t *detail);
 
 static SetProcessDpiAwarenessContextFn pSetProcessDpiAwarenessContext;
 static GetDpiForWindowFn pGetDpiForWindow;
@@ -450,6 +454,7 @@ static void AddTask(HWND hwnd) {
     g_tasks[g_taskCount].captureWidth = 0;
     g_tasks[g_taskCount].captureHeight = 0;
     g_tasks[g_taskCount].capturePending = false;
+    g_tasks[g_taskCount].wasOffscreen = false;
     g_tasks[g_taskCount].title[0] = L'\\0';
     GetWindowTextW(hwnd, g_tasks[g_taskCount].title, COUNT_OF(g_tasks[g_taskCount].title));
     if (!g_tasks[g_taskCount].title[0]) {
@@ -568,6 +573,59 @@ static Layout ComputeLayout(void) {
     return layout;
 }
 
+static void LogThumbnailEvent(const wchar_t *event, HWND hwnd, const wchar_t *detail) {
+    WCHAR directory[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", directory, COUNT_OF(directory));
+    if (!length || length >= COUNT_OF(directory) - 32) {
+        lstrcpyW(directory, L".");
+    }
+    lstrcatW(directory, L"\\dumb-alt-tab");
+    CreateDirectoryW(directory, NULL);
+
+    WCHAR path[MAX_PATH];
+    lstrcpyW(path, directory);
+    lstrcatW(path, L"\\thumbnail.log");
+
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    RECT rect = {0, 0, 0, 0};
+    BOOL hasRect = hwnd && IsWindow(hwnd) && GetWindowRect(hwnd, &rect);
+    DWORD pid = 0;
+    if (hwnd && IsWindow(hwnd)) GetWindowThreadProcessId(hwnd, &pid);
+    WCHAR title[256] = L"";
+    WCHAR className[128] = L"";
+    if (hwnd && IsWindow(hwnd)) {
+        GetWindowTextW(hwnd, title, COUNT_OF(title));
+        GetClassNameW(hwnd, className, COUNT_OF(className));
+    }
+
+    WCHAR line[2048];
+    int chars = swprintf(line, COUNT_OF(line),
+        L"%04u-%02u-%02u %02u:%02u:%02u.%03u [pid=%lu tid=%lu] %ls hwnd=0x%p pid=%lu "
+        L"rect=%ls%ld,%ld,%ld,%ld class=\"%ls\" title=\"%ls\" detail=\"%ls\"\r\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+        now.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(),
+        event ? event : L"EVENT", hwnd, pid, hasRect ? L"" : L"unavailable/",
+        rect.left, rect.top, rect.right, rect.bottom,
+        className, title, detail ? detail : L"");
+    if (chars <= 0 || chars >= (int)COUNT_OF(line)) return;
+
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        char utf8[8192];
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, line, chars, utf8,
+                                        (int)sizeof(utf8), NULL, NULL);
+        if (bytes > 0) {
+            DWORD written = 0;
+            WriteFile(file, utf8, (DWORD)bytes, &written, NULL);
+        }
+        CloseHandle(file);
+    }
+    OutputDebugStringW(line);
+}
+
 static bool IsWindowOutsideVirtualScreen(HWND hwnd) {
     RECT windowRect;
     if (!GetWindowRect(hwnd, &windowRect)) return false;
@@ -595,9 +653,11 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CaptureResult));
     if (!result) return NULL;
     result->hwnd = hwnd;
+    LogThumbnailEvent(L"PRINTWINDOW_BEGIN", hwnd, L"starting PrintWindow(PW_RENDERFULLCONTENT)");
 
     RECT rect;
     if (!IsWindow(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rect)) {
+        LogThumbnailEvent(L"PRINTWINDOW_SKIP", hwnd, L"window invalid, minimized, or GetWindowRect failed");
         return result;
     }
 
@@ -605,6 +665,9 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     int height = rect.bottom - rect.top;
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
         (uint64_t)width * (uint64_t)height > 16000000ULL) {
+        WCHAR detail[256];
+        swprintf(detail, COUNT_OF(detail), L"capture dimensions rejected: %d x %d", width, height);
+        LogThumbnailEvent(L"PRINTWINDOW_SKIP", hwnd, detail);
         return result;
     }
 
@@ -647,10 +710,14 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
     ReleaseDC(NULL, screen);
 
     if (painted) {
+        WCHAR detail[256];
+        swprintf(detail, COUNT_OF(detail), L"PrintWindow succeeded; frame=%d x %d", width, height);
+        LogThumbnailEvent(L"PRINTWINDOW_SUCCESS", hwnd, detail);
         result->bitmap = bitmap;
         result->width = width;
         result->height = height;
     } else {
+        LogThumbnailEvent(L"PRINTWINDOW_FAILED", hwnd, L"both PW_RENDERFULLCONTENT and flags=0 returned FALSE");
         DeleteObject(bitmap);
     }
     return result;
@@ -714,9 +781,11 @@ static void RequestOffscreenCaptures(void) {
             continue;
         }
         task->capturePending = true;
+        LogThumbnailEvent(L"CAPTURE_REQUEST", task->hwnd, L"queued offscreen window for background PrintWindow");
         if (!PostThreadMessageW(g_captureThreadId, WM_APP_CAPTURE_REQUEST,
                                 (WPARAM)task->hwnd, 0)) {
             task->capturePending = false;
+            LogThumbnailEvent(L"CAPTURE_QUEUE_FAILED", task->hwnd, L"PostThreadMessageW failed");
         }
     }
 }
@@ -733,8 +802,13 @@ static void AcceptCaptureResult(CaptureResult *result) {
             task->capturedFrame = result->bitmap;
             task->captureWidth = result->width;
             task->captureHeight = result->height;
+            LogThumbnailEvent(L"CAPTURE_APPLIED", task->hwnd, L"new captured frame installed for overlay rendering");
             result->bitmap = NULL;
             InvalidateRect(g_overlay, NULL, FALSE);
+        } else {
+            LogThumbnailEvent(L"CAPTURE_DISCARDED", result->hwnd,
+                              result->bitmap ? L"window no longer valid/offscreen when result arrived" :
+                                               L"capture returned no bitmap; icon fallback remains");
         }
         break;
     }
@@ -759,16 +833,39 @@ static void UpdateTaskThumbnails(const Layout *layout) {
            virtual desktop. Use the asynchronously captured PrintWindow frame
            for those sources instead of showing a stale DWM thumbnail. */
         if (IsWindowOutsideVirtualScreen(task->hwnd)) {
+            if (!task->wasOffscreen) {
+                task->wasOffscreen = true;
+                LogThumbnailEvent(L"WINDOW_OFFSCREEN_DETECTED", task->hwnd,
+                                  L"window is fully outside virtual screen during thumbnail update");
+            }
             if (task->thumbnail) {
-                DwmUnregisterThumbnail(task->thumbnail);
+                HRESULT unregisterHr = DwmUnregisterThumbnail(task->thumbnail);
+                WCHAR detail[128];
+                swprintf(detail, COUNT_OF(detail), L"DwmUnregisterThumbnail hr=0x%08lx",
+                         (unsigned long)unregisterHr);
+                LogThumbnailEvent(L"DWM_THUMBNAIL_UNREGISTER_OFFSCREEN", task->hwnd, detail);
                 task->thumbnail = NULL;
             }
             continue;
         }
 
-        if (!task->thumbnail &&
-            FAILED(DwmRegisterThumbnail(g_overlay, task->hwnd, &task->thumbnail))) {
-            task->thumbnail = NULL;
+        if (task->wasOffscreen) {
+            task->wasOffscreen = false;
+            LogThumbnailEvent(L"WINDOW_BACK_ONSCREEN", task->hwnd,
+                              L"window returned to virtual screen; resume DWM thumbnail path");
+        }
+        if (!task->thumbnail) {
+            HRESULT registerHr = DwmRegisterThumbnail(g_overlay, task->hwnd, &task->thumbnail);
+            if (FAILED(registerHr)) {
+                WCHAR detail[128];
+                swprintf(detail, COUNT_OF(detail), L"DwmRegisterThumbnail failed hr=0x%08lx",
+                         (unsigned long)registerHr);
+                LogThumbnailEvent(L"DWM_THUMBNAIL_REGISTER_FAILED", task->hwnd, detail);
+                task->thumbnail = NULL;
+            } else {
+                LogThumbnailEvent(L"DWM_THUMBNAIL_REGISTERED", task->hwnd,
+                                  L"DwmRegisterThumbnail succeeded");
+            }
         }
         if (!task->thumbnail) continue;
 
@@ -788,7 +885,12 @@ static void UpdateTaskThumbnails(const Layout *layout) {
         props.fVisible = TRUE;
         props.opacity = 255;
         props.fSourceClientAreaOnly = FALSE;
-        if (FAILED(DwmUpdateThumbnailProperties(task->thumbnail, &props))) {
+        HRESULT updateHr = DwmUpdateThumbnailProperties(task->thumbnail, &props);
+        if (FAILED(updateHr)) {
+            WCHAR detail[128];
+            swprintf(detail, COUNT_OF(detail), L"DwmUpdateThumbnailProperties failed hr=0x%08lx",
+                     (unsigned long)updateHr);
+            LogThumbnailEvent(L"DWM_THUMBNAIL_UPDATE_FAILED", task->hwnd, detail);
             DwmUnregisterThumbnail(task->thumbnail);
             task->thumbnail = NULL;
         }
@@ -1081,6 +1183,10 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
             }
             break;
         case EVENT_OBJECT_LOCATIONCHANGE:
+            if (IsWindow(hwnd) && IsWindowOutsideVirtualScreen(hwnd)) {
+                LogThumbnailEvent(L"LOCATION_CHANGE_OFFSCREEN", hwnd,
+                                  L"EVENT_OBJECT_LOCATIONCHANGE: window is fully outside virtual screen");
+            }
             /* DWM can retain a stale thumbnail when a source window is moved
                completely outside the virtual desktop. Re-register only that
                source after its position changes so DWM rebuilds the capture. */
