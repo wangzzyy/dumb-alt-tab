@@ -111,6 +111,7 @@ static HWINEVENTHOOK g_foregroundHook;
 static HWINEVENTHOOK g_minimizeHook;
 static HWINEVENTHOOK g_lifecycleHook;
 static HWINEVENTHOOK g_cloakHook;
+static HWINEVENTHOOK g_locationHook;
 
 static TaskItem g_tasks[MAX_TASKS];
 static int g_taskCount;
@@ -856,6 +857,21 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                 MruPushFront(hwnd);
             }
             break;
+        case EVENT_OBJECT_LOCATIONCHANGE:
+            /* DWM can retain a stale thumbnail when a source window is moved
+               completely outside the virtual desktop. Re-register only that
+               source after its position changes so DWM rebuilds the capture. */
+            if (g_overlayVisible) {
+                for (int i = 0; i < g_taskCount; ++i) {
+                    if (g_tasks[i].hwnd == hwnd && g_tasks[i].thumbnail) {
+                        DwmUnregisterThumbnail(g_tasks[i].thumbnail);
+                        g_tasks[i].thumbnail = NULL;
+                        PositionOverlay();
+                        break;
+                    }
+                }
+            }
+            break;
         default:
             break;
     }
@@ -1047,6 +1063,8 @@ static void InstallWinEventHooks(void) {
                                       NULL, WinEventProc, 0, 0, flags);
     g_cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
                                   NULL, WinEventProc, 0, 0, flags);
+    g_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                     NULL, WinEventProc, 0, 0, flags);
 }
 
 static void UninstallWinEventHooks(void) {
@@ -1054,10 +1072,12 @@ static void UninstallWinEventHooks(void) {
     if (g_minimizeHook) UnhookWinEvent(g_minimizeHook);
     if (g_lifecycleHook) UnhookWinEvent(g_lifecycleHook);
     if (g_cloakHook) UnhookWinEvent(g_cloakHook);
+    if (g_locationHook) UnhookWinEvent(g_locationHook);
     g_foregroundHook = NULL;
     g_minimizeHook = NULL;
     g_lifecycleHook = NULL;
     g_cloakHook = NULL;
+    g_locationHook = NULL;
 }
 
 static int RunMessageLoop(void) {
