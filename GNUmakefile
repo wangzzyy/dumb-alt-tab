@@ -12,7 +12,7 @@ VERSION_BUILD := 0
 VERSION       := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)
 VERSION_FULL  := $(VERSION).$(VERSION_BUILD)
 
-CFLAGS    := -std=c23 -Wall -Wextra -Wconversion -Oz
+CFLAGS    := -std=c2x -Wall -Wextra -Wconversion -Oz
 LDFLAGS   := -s -municode -mwindows
 LDLIBS    := -ldwmapi -lgdi32 -lshell32 -luser32
 RCFLAGS   := -I src \
