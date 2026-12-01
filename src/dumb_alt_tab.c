@@ -549,8 +549,37 @@ static Layout ComputeLayout(void) {
     return layout;
 }
 
+static bool IsWindowOutsideVirtualScreen(HWND hwnd) {
+    RECT windowRect;
+    if (!GetWindowRect(hwnd, &windowRect)) return false;
+
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    return windowRect.right <= left || windowRect.left >= right ||
+           windowRect.bottom <= top || windowRect.top >= bottom;
+}
+
 static void UpdateTaskThumbnails(const Layout *layout) {
     if (!g_overlay || !layout) return;
+
+    /* Windows fully outside the virtual desktop can have a stale DWM
+       redirection surface. Flush composition, then rebuild those thumbnail
+       registrations when the selector opens instead of reusing the stale one. */
+    bool hasOffscreenWindow = false;
+    for (int i = 0; i < g_taskCount; ++i) {
+        if (IsWindow(g_tasks[i].hwnd) && !IsIconic(g_tasks[i].hwnd) &&
+            IsWindowOutsideVirtualScreen(g_tasks[i].hwnd)) {
+            hasOffscreenWindow = true;
+            break;
+        }
+    }
+    if (hasOffscreenWindow) {
+        DwmFlush();
+    }
+
     for (int i = 0; i < g_taskCount; ++i) {
         TaskItem *task = &g_tasks[i];
         if (!IsWindow(task->hwnd) || IsIconic(task->hwnd)) {
@@ -560,6 +589,15 @@ static void UpdateTaskThumbnails(const Layout *layout) {
             }
             continue;
         }
+
+        /* Re-register off-desktop sources on every selector opening. DWM may
+           otherwise keep presenting the last redirected frame for an
+           occluded/off-screen top-level window. */
+        if (task->thumbnail && IsWindowOutsideVirtualScreen(task->hwnd)) {
+            DwmUnregisterThumbnail(task->thumbnail);
+            task->thumbnail = NULL;
+        }
+
         if (!task->thumbnail &&
             FAILED(DwmRegisterThumbnail(g_overlay, task->hwnd, &task->thumbnail))) {
             task->thumbnail = NULL;
