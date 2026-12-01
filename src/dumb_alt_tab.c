@@ -88,6 +88,8 @@ typedef struct TaskItem {
     HBITMAP capturedFrame;
     int captureWidth;
     int captureHeight;
+    uint64_t captureHash;
+    unsigned int unchangedCaptureCount;
     bool capturePending;
     bool wasOffscreen;
     WCHAR title[256];
@@ -648,7 +650,20 @@ typedef struct CaptureResult {
     HBITMAP bitmap;
     int width;
     int height;
+    uint64_t frameHash;
 } CaptureResult;
+
+/* FNV-1a over the complete top-down 32-bit DIB. This detects whether
+   PrintWindow is returning new pixels or repeatedly returning the same frame. */
+static uint64_t HashCapturedPixels(const void *data, SIZE_T size) {
+    const unsigned char *bytes = (const unsigned char *)data;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (SIZE_T i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
 
 /* PrintWindow can wait on an unresponsive target. It therefore runs only on
    this dedicated worker thread, never on the keyboard-hook or UI thread. */
@@ -720,7 +735,10 @@ static CaptureResult *CaptureWindowFrame(HWND hwnd) {
 
     if (painted) {
         WCHAR detail[256];
-        swprintf(detail, COUNT_OF(detail), L"PrintWindow succeeded; frame=%d x %d", width, height);
+        result->frameHash = HashCapturedPixels(pixels, (SIZE_T)width * (SIZE_T)height * 4);
+        swprintf(detail, COUNT_OF(detail),
+                 L"PrintWindow succeeded; frame=%d x %d hash=0x%016llx",
+                 width, height, (unsigned long long)result->frameHash);
         LogThumbnailEvent(L"PRINTWINDOW_SUCCESS", hwnd, detail);
         result->bitmap = bitmap;
         result->width = width;
@@ -807,11 +825,31 @@ static void AcceptCaptureResult(CaptureResult *result) {
         task->capturePending = false;
         if (result->bitmap && IsWindow(task->hwnd) && !IsIconic(task->hwnd) &&
             IsWindowOutsideVirtualScreen(task->hwnd)) {
+            bool sameFrame = task->captureHash != 0 &&
+                             task->captureHash == result->frameHash;
+            WCHAR detail[256];
+            if (sameFrame) {
+                ++task->unchangedCaptureCount;
+                swprintf(detail, COUNT_OF(detail),
+                         L"frame unchanged; hash=0x%016llx consecutive_unchanged=%u",
+                         (unsigned long long)result->frameHash,
+                         task->unchangedCaptureCount);
+                LogThumbnailEvent(L"PRINTWINDOW_FRAME_UNCHANGED", task->hwnd, detail);
+            } else {
+                swprintf(detail, COUNT_OF(detail),
+                         L"pixels changed/new baseline; old_hash=0x%016llx new_hash=0x%016llx",
+                         (unsigned long long)task->captureHash,
+                         (unsigned long long)result->frameHash);
+                LogThumbnailEvent(L"PRINTWINDOW_FRAME_CHANGED", task->hwnd, detail);
+                task->unchangedCaptureCount = 0;
+            }
             if (task->capturedFrame) DeleteObject(task->capturedFrame);
             task->capturedFrame = result->bitmap;
             task->captureWidth = result->width;
             task->captureHeight = result->height;
-            LogThumbnailEvent(L"CAPTURE_APPLIED", task->hwnd, L"new captured frame installed for overlay rendering");
+            task->captureHash = result->frameHash;
+            LogThumbnailEvent(L"CAPTURE_APPLIED", task->hwnd,
+                              L"captured bitmap installed for overlay rendering");
             result->bitmap = NULL;
             InvalidateRect(g_overlay, NULL, FALSE);
         } else {
