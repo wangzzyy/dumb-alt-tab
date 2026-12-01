@@ -541,18 +541,6 @@ static Layout ComputeLayout(void) {
                 max(0, layout.columns - 1) * layout.gap;
     int height = layout.outer * 2 + layout.rows * layout.cardHeight +
                  max(0, layout.rows - 1) * layout.gap;
-    if (height > workHeight - ScaleForDpi(24, dpi)) {
-        layout.rows = max(1, (workHeight - ScaleForDpi(24, dpi) -
-                              layout.outer * 2 + layout.gap) /
-                             (layout.cardHeight + layout.gap));
-        layout.cardHeight = max(ScaleForDpi(70, dpi),
-                                (workHeight - ScaleForDpi(24, dpi) -
-                                 layout.outer * 2 - (layout.rows - 1) * layout.gap) /
-                                layout.rows);
-        layout.thumbHeight = max(ScaleForDpi(48, dpi), layout.cardHeight - layout.titleHeight);
-        height = layout.outer * 2 + layout.rows * layout.cardHeight +
-                 max(0, layout.rows - 1) * layout.gap;
-    }
     layout.bounds.left = work.left + (workWidth - width) / 2;
     layout.bounds.top = work.top + (workHeight - height) / 2;
     layout.bounds.right = layout.bounds.left + width;
