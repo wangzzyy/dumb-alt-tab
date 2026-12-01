@@ -1241,3 +1241,150 @@ static DWORD WINAPI HookThreadProc(void *context) {
     PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
 
     g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, g_instance, 0);
+    SetEvent(g_hookReadyEvent);
+
+    if (!g_keyboardHook) {
+        return 1;
+    }
+
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnhookWindowsHookEx(g_keyboardHook);
+    g_keyboardHook = NULL;
+    return 0;
+}
+
+static bool StartKeyboardHook(void) {
+    g_hookReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_hookReadyEvent) return false;
+
+    g_hookThread = CreateThread(NULL, 0, HookThreadProc, NULL, 0, NULL);
+    if (!g_hookThread) return false;
+
+    WaitForSingleObject(g_hookReadyEvent, 2000);
+    return g_keyboardHook != NULL;
+}
+
+static void StopKeyboardHook(void) {
+    if (g_hookThreadId) {
+        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+    }
+    if (g_hookThread) {
+        WaitForSingleObject(g_hookThread, 2000);
+        CloseHandle(g_hookThread);
+        g_hookThread = NULL;
+    }
+    if (g_hookReadyEvent) {
+        CloseHandle(g_hookReadyEvent);
+        g_hookReadyEvent = NULL;
+    }
+}
+
+static void InstallWinEventHooks(void) {
+    DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    g_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                       NULL, WinEventProc, 0, 0, flags);
+    g_minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+                                     NULL, WinEventProc, 0, 0, flags);
+    g_lifecycleHook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+                                      NULL, WinEventProc, 0, 0, flags);
+    g_cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+                                  NULL, WinEventProc, 0, 0, flags);
+    g_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                     NULL, WinEventProc, 0, 0, flags);
+}
+
+static void UninstallWinEventHooks(void) {
+    if (g_foregroundHook) UnhookWinEvent(g_foregroundHook);
+    if (g_minimizeHook) UnhookWinEvent(g_minimizeHook);
+    if (g_lifecycleHook) UnhookWinEvent(g_lifecycleHook);
+    if (g_cloakHook) UnhookWinEvent(g_cloakHook);
+    if (g_locationHook) UnhookWinEvent(g_locationHook);
+    g_foregroundHook = NULL;
+    g_minimizeHook = NULL;
+    g_lifecycleHook = NULL;
+    g_cloakHook = NULL;
+    g_locationHook = NULL;
+}
+
+static int RunMessageLoop(void) {
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        switch (msg.message) {
+            case WM_APP_ALTTAB:
+                BeginOrCycleSwitch(msg.wParam != 0);
+                break;
+            case WM_APP_ALTUP:
+                CommitSwitch();
+                break;
+            case WM_APP_CANCEL:
+                CancelSwitch();
+                break;
+            case WM_APP_REPAINT:
+                InvalidateRect(g_overlay, NULL, FALSE);
+                break;
+            case WM_APP_QUITAPP:
+                DestroyWindow(g_overlay);
+                break;
+            default:
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                break;
+        }
+    }
+    return (int)msg.wParam;
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE previousInstance,
+                    PWSTR commandLine, int showCommand) {
+    (void)previousInstance;
+    (void)commandLine;
+    (void)showCommand;
+
+    g_instance = hInstance;
+    g_uiThreadId = GetCurrentThreadId();
+
+    g_singleInstanceMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+    if (!g_singleInstanceMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(NULL, L"dumb-alt-tab is already running.", L"dumb-alt-tab", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+
+    LoadDynamicApis();
+    SetDpiAwareness();
+
+    if (!CreateOverlayWindow()) {
+        MessageBoxW(NULL, L"Could not create the Alt-Tab overlay window.", L"dumb-alt-tab", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    if (!StartCaptureWorker()) {
+        /* The selector remains usable with DWM thumbnails and icons if the
+           optional background capture worker cannot be started. */
+    }
+
+    InstallWinEventHooks();
+    if (!StartKeyboardHook()) {
+        MessageBoxW(NULL, L"Could not install the low-level keyboard hook.", L"dumb-alt-tab", MB_OK | MB_ICONERROR);
+        UninstallWinEventHooks();
+        DestroyWindow(g_overlay);
+        return 1;
+    }
+
+    int result = RunMessageLoop();
+
+    StopKeyboardHook();
+    StopCaptureWorker();
+    UninstallWinEventHooks();
+    ClearTasks();
+
+    if (g_singleInstanceMutex) {
+        ReleaseMutex(g_singleInstanceMutex);
+        CloseHandle(g_singleInstanceMutex);
+    }
+
+    return result;
+}
